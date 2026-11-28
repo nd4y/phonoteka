@@ -469,9 +469,49 @@ def _cleanup_table(settings, table, columns, condition, clean_row):
     return changed
 
 
+def recover_alignment_usage(conn, track_id, revision, data):
+    """Recover only the original receipt for the same saved inference result."""
+    if 'alignment_usage' in data:
+        return
+    asr = data.get('asr') or {}
+    remote_id = asr.get('remote_job_id')
+    if not remote_id or asr.get('input_sha256') != revision:
+        return
+    rows = conn.execute("""SELECT j.payload, json_extract(i.result,'$.alignment_coverage') AS coverage
+        FROM job_items i JOIN jobs j ON j.id=i.job_id WHERE i.item_key=? AND i.state='succeeded'
+        AND j.kind IN ('align','transcribe') AND json_extract(i.result,'$.inference_job_id')=?
+        AND json_type(i.result,'$.alignment_coverage') IN ('real','integer') LIMIT 2""",
+        (track_id, remote_id)).fetchall()
+    aligned = data.get('alignment')
+    if len(rows) == 1:
+        items = [v for v in loads(rows[0]['payload']).get('items', [])
+                 if v.get('track_id') == track_id and v.get('sha256') == revision]
+        if len(items) == 1:
+            item = items[0]
+            usage = references({'field_sources': item.get('reference_sources', {})})
+            if usage and (not aligned or (aligned.get('coverage') == rows[0]['coverage']
+                          and _same_alignment_reference(aligned, item))):
+                data['alignment_usage'] = usage
+                return
+    # The independent transcript and any accepted lyric document remain intact.
+    # A cached alignment with no attributable source can be calculated again.
+    data.pop('alignment', None)
+
+
+def _same_alignment_reference(aligned, item):
+    text = item.get('reference_text')
+    if text:
+        return hashlib.sha256(text.encode()).hexdigest() == aligned.get('text_sha256')
+    # Cleanup may already have removed the text from the original job.
+    ref = item.get('lyrics_reference') or {}
+    return all(ref.get(k) and ref[k] == aligned.get(k) for k in ('document_id', 'words_revision'))
+
+
 def _clean_cached_analysis(conn, row):
     original = loads(row["payload"])
-    cleaned = prepare_analysis(conn, original, register=True)
+    recovered = dict(original)
+    recover_alignment_usage(conn, row['track_id'], row['input_sha256'], recovered)
+    cleaned = prepare_analysis(conn, recovered, register=True)
     if original == cleaned:
         return 0
     conn.execute("UPDATE analyses SET payload=? WHERE track_id=?", (db.encode(cleaned), row["track_id"]))
@@ -518,7 +558,7 @@ def cleanup_cache(settings):
         for provider in TERMS:
             if not any(rule(conn, provider, kind).get("allow_cache") for kind in DATA_TYPES):
                 conn.execute("DELETE FROM provider_cache WHERE provider=?", (provider,))
-    changed = _cleanup_table(settings, "analyses", "track_id,payload", "1", _clean_cached_analysis)
+    changed = _cleanup_table(settings, "analyses", "track_id,input_sha256,payload", "1", _clean_cached_analysis)
     _cleanup_table(settings, "proposals", "id,payload", "1", _clean_cached_proposal)
     _cleanup_table(settings, "jobs", "id,payload,state,completed", "state!='running'", _clean_cached_job)
     _cleanup_table(settings, "settings", "key,value", "key LIKE 'release_review:%'", _clean_release_review)
@@ -598,6 +638,8 @@ def cleanup_batch(settings, *, limit=32, now=None):
             entity, identity = entry['entity'], entry['identity']
             key, column, clean = tables[entity]
             columns = key + ',' + column + (',state,completed' if entity == 'jobs' else '')
+            if entity == 'analyses':
+                columns += ',input_sha256'
             row = conn.execute(f'SELECT {columns} FROM {entity} WHERE {key}=?', (identity,)).fetchone()
             if row is None:
                 conn.execute('DELETE FROM policy_cleanup WHERE entity=? AND identity=?', (entity, identity))

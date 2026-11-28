@@ -1049,7 +1049,8 @@ class Worker:
             previous=conn.execute('SELECT payload FROM analyses WHERE track_id=? AND input_sha256=?',(item['track_id'],item['sha256'])).fetchone()
             if previous:
                 old=json.loads(previous['payload'])
-                for key in ('asr','alignment'):
+                provider_policy.recover_alignment_usage(conn, item['track_id'], item['sha256'], old)
+                for key in ('asr','alignment','alignment_usage'):
                     if key in old: result[key]=old[key]
                 if embedded_check:
                     new_ids = {c['id'] for c in result['candidates']}

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -174,6 +175,44 @@ def test_expired_cache_is_cleaned_in_analysis_proposal_and_queued_job(client, se
     task = db.fetchone(settings.db_path, "SELECT * FROM jobs WHERE id='job'")
     assert task['state'] == 'cancelled' and task['error'] == 'provider_policy_expired'
     assert 'Known provider words' not in task['payload']
+
+
+@pytest.mark.parametrize('case', ['current', 'expired', 'different_words', 'different_revision',
+                                  'different_job', 'transcription_only', 'removed_alignment', 'ambiguous'])
+def test_recover_original_alignment_receipt_from_native_job(client, settings, case):
+    tid, sha = seed(settings)
+    now = db.utcnow()
+    text = 'fixture verse'
+    ref = {'document_id': 'doc', 'words_revision': 'revision'}
+    asr = {'remote_job_id': 'engine-run', 'input_sha256': sha}
+    alignment = {**ref, 'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'coverage': 0.0}
+    data = {'asr': asr, 'candidates': []}
+    if case != 'removed_alignment':
+        data['alignment'] = alignment
+    with db.transaction(settings.db_path) as conn:
+        grant(conn)
+        usage = policy.candidate_usage(conn, lyrics(), time.time() - (7200 if case == 'expired' else 10))
+        item = {'track_id': tid, 'sha256': 'other' if case == 'different_revision' else sha,
+                'reference_sources': {'lrc': {'usage': usage}}, 'lyrics_reference': ref}
+        if case != 'expired':
+            item['reference_text'] = 'changed words' if case == 'different_words' else text
+        result = {'inference_job_id': 'other-run' if case == 'different_job' else 'engine-run',
+                  'alignment_coverage': None if case == 'transcription_only' else 0.0}
+        for jid in (['j1', 'j2'] if case == 'ambiguous' else ['j1']):
+            conn.execute("""INSERT INTO jobs(id,kind,state,stage,payload,total,created_at,updated_at)
+                VALUES(?,'align','succeeded','completed',?,1,?,?)""", (jid, db.encode({'items': [item]}), now, now))
+            conn.execute('INSERT INTO job_items VALUES(?,?,?,?)', (jid, tid, 'succeeded', db.encode(result)))
+        conn.execute('INSERT INTO analyses VALUES(?,?,?,?)', (tid, sha, db.encode(data), now))
+        conn.execute("UPDATE policy_cleanup SET due=NULL")
+        conn.execute("DELETE FROM settings WHERE key='alignment_usage_recovery_v1'")
+    db.initialize(settings.db_path)
+    policy.cleanup_batch(settings)
+    saved = json.loads(db.fetchone(settings.db_path, 'SELECT payload FROM analyses WHERE track_id=?', (tid,))['payload'])
+    assert saved['asr'] == asr
+    assert (saved.get('alignment_usage') == [usage]) == (case in {'current', 'expired', 'removed_alignment'})
+    assert ('alignment' in saved) == (case == 'current')
+    db.initialize(settings.db_path)
+    assert policy.cleanup_batch(settings)['scanned'] == 0
 
 
 def test_inherited_alignment_constraints_cannot_be_laundered_as_local_asr(client, settings):
