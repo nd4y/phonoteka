@@ -46,7 +46,8 @@ def fixture(settings, client, headers):
         analysis = {'input_sha256': sha, 'candidates': [metadata_candidate, fingerprint, lyric_candidate], 'sources': [],
             'asr': {'remote_job_id': 'f' * 64, 'input_sha256': sha, 'text': 'Hello world Good song', 'language': 'en',
                     'engine': 'faster-whisper', 'model': 'small', 'model_revision': 'fixture'},
-            'alignment': {'document_id': document['document_id'], 'words_revision': document['words_revision'], 'lines': lines,
+            'alignment_usage': [],
+            'alignment': {'document_id': document['document_id'], 'words_revision': document['words_revision'], 'lines': lines, 'lrc': proposed,
                 'method': quality.PROFILE['methods'][0], 'complete': True, 'coverage': 1.0, 'automatic_acceptance': False}}
         analysis = provider_policy.prepare_analysis(conn, analysis)
         conn.execute('INSERT INTO analyses VALUES(?,?,?,?)', (tid, sha, db.encode(analysis), db.utcnow()))
@@ -114,6 +115,7 @@ def test_automatic_gate_requires_stable_intake_even_after_hypothetical_pilot(set
 
 
 @pytest.mark.parametrize(('mutation', 'expected'), [
+    (lambda data: data.pop('alignment_usage'), 'alignment_dependency_stale'),
     (lambda data: data['asr'].update(text='completely unrelated alien words and different content'), 'independent_asr_contradiction'),
     (lambda data: data['alignment']['lines'][0].update(start_ms=None, end_ms=None, state='unaligned'), 'complete_reliable_timings_required'),
     (lambda data: data['alignment']['lines'][0].update(minimum_token_probability=.01, low_probability_words=1), 'line_quality_below_profile'),

@@ -112,6 +112,7 @@ export function FolderPreparation({
   const [run, setRun] = useState<Run>({}),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  const [statusError, setStatusError] = useState("");
   const [automatic, setAutomatic] = useState(true);
   const autofill = automatic && summary?.read_only === false;
   const [generation, setGeneration] = useState(0),
@@ -144,10 +145,11 @@ export function FolderPreparation({
         });
         if (controller.signal.aborted) return;
         setRun(state);
+        setStatusError("");
         if (state.state === "active") timer = setTimeout(poll, 3000);
       } catch (e) {
         if (!controller.signal.aborted) {
-          setError(messageFor(e));
+          setStatusError(messageFor(e));
           timer = setTimeout(poll, 10000);
         }
       }
@@ -487,9 +489,9 @@ export function FolderPreparation({
           </div>
         </div>
       )}
-      {error && (
+      {(error || statusError) && (
         <p role="alert">
-          {error}{" "}
+          {error || statusError}{" "}
           <button className="button subtle" onClick={() => setGeneration((n) => n + 1)}>
             Обновить
           </button>

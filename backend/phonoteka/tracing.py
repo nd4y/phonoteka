@@ -254,24 +254,37 @@ HTTP_TRANSPORT_PHASES = frozenset(('network.connect','network.tls','http.send_he
 
 
 def _encode_transport_phase(span, templates):
-    """Reuse only immutable wire fields of a successful local TCP phase.
+    """Reuse immutable wire fields of successful local HTTP, DNS and TCP spans.
 
     On this pinned OTLP schema, spans with this shape differ solely in their
     IDs and timestamps. Use the SDK for every other shape, including failures.
     Templates are local to one bounded batch and never retain an SDK span.
     """
-    if span.name not in HTTP_TRANSPORT_PHASES or span.kind is not SpanKind.INTERNAL or span.status.status_code is not StatusCode.UNSET:
+    expected_kind = SpanKind.CLIENT if span.name == 'http.client' else SpanKind.INTERNAL
+    exchange = span.name in ('http.client','dns.lookup')
+    if (span.name not in HTTP_TRANSPORT_PHASES and not exchange
+            or span.kind is not expected_kind or span.status.status_code is not StatusCode.UNSET):
         return _encode_span(span)
     context = span.get_span_context()
     parent = span.parent
     if (not parent or not parent.is_valid or parent.is_remote or context.trace_state or span.events or span.links
-            or span.dropped_attributes or span.dropped_events or span.dropped_links
-            or span.attributes != {'network.transport':'tcp'} or span.status.description):
+            or span.dropped_attributes or span.dropped_events or span.dropped_links or span.status.description):
         return _encode_span(span)
-    template = templates.get(span.name)
+    if exchange:
+        # OTLP preserves both type and attribute order. For all other value
+        # types (including bool, which compares equal to integers) use the SDK.
+        attributes = tuple(span.attributes.items())
+        if any(type(value) not in (str, int) for _,value in attributes):
+            return _encode_span(span)
+    else:
+        if span.attributes != {'network.transport':'tcp'}:
+            return _encode_span(span)
+        attributes = None
+    key = (span.name, attributes, context.trace_flags, parent.trace_flags)
+    template = templates.get(key)
     if template is None:
         template = _encode_span(span)
-        templates[span.name] = template
+        templates[key] = template
         return template
     encoded = type(template)()
     encoded.CopyFrom(template)

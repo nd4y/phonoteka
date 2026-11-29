@@ -666,7 +666,8 @@ def test_inference_starts_during_existing_metadata_batch(settings,monkeypatch):
 def test_metadata_refresh_retains_same_revision_asr(client,settings):
     settings=replace(settings,external_metadata=True)
     headers=authenticated(client,settings);identity,sha=seed(settings)
-    previous={'input_sha256':sha,'asr':{'text':'independent draft'},'alignment':{'coverage':.5},'candidates':[{'id':'alignment:1','provider':'independent_asr'}]}
+    previous={'input_sha256':sha,'asr':{'text':'independent draft'},'alignment':{'coverage':.5},'alignment_usage':[],
+              'candidates':[{'id':'alignment:1','provider':'independent_asr'}]}
     with db.transaction(settings.db_path) as conn:conn.execute('INSERT INTO analyses VALUES(?,?,?,?)',(identity,sha,db.encode(previous),db.utcnow()))
     class Fixture:
         async def analyze(self,*args):return {'input_sha256':sha,'candidates':[],'sources':[],'state':'no_match'}

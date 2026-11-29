@@ -1,5 +1,6 @@
 """Native UI-plan/queue contracts for a separate artwork-only lookup capability."""
 import copy
+import hashlib
 import json
 import time
 import uuid
@@ -40,12 +41,27 @@ def setup_artwork(cfg, tid):
     return complete, old_key, old_value
 
 
-def test_known_album_becomes_analyze_only_without_reopening_old_receipt(library, monkeypatch):
+@pytest.mark.parametrize('reference_receipt', [True, False], ids=['attributed_reference', 'unproven_reference'])
+def test_known_album_becomes_analyze_only_without_reopening_old_receipt(library, monkeypatch, reference_receipt):
     cfg, client, headers, tid, sha, path = library
     complete, old_key, old_value = setup_artwork(cfg, tid)
-    with db.connect(cfg.db_path) as conn:
-        old_analysis = json.loads(conn.execute('SELECT payload FROM analyses WHERE track_id=?', (tid,)).fetchone()[0])
+    with db.transaction(cfg.db_path) as conn:
+        old_analysis = json.loads(conn.execute('SELECT payload FROM analyses WHERE track_id=? AND input_sha256=?',
+                                               (tid, sha)).fetchone()[0])
         old_lyrics = next(c for c in old_analysis['candidates'] if c['id'] == 'lrclib:retained')
+        asr = {**old_analysis['asr'], 'input_sha256': sha, 'remote_job_id': 'artwork-fixture-asr'}
+        alignment = {'coverage': .12, 'complete': False,
+                     'text_sha256': hashlib.sha256(old_lyrics['plain_lyrics'].encode('utf-8')).hexdigest()}
+        old_analysis.update(asr=asr, alignment=alignment)
+        if reference_receipt:
+            old_analysis['alignment_usage'] = [old_lyrics['usage']]
+        else:
+            old_analysis.pop('alignment_usage', None)
+        conn.execute('UPDATE analyses SET payload=? WHERE track_id=? AND input_sha256=?',
+                     (db.encode(old_analysis), tid, sha))
+    # An artwork provider does not supply an ASR transcript or alignment.
+    for field in ('asr', 'alignment', 'alignment_usage'):
+        complete.pop(field, None)
     before = media.sha256_file(path)
     value = entry(client)
     assert not value['ready'] and not value['changes']
@@ -82,7 +98,11 @@ def test_known_album_becomes_analyze_only_without_reopening_old_receipt(library,
         retained = next(c for c in result['candidates'] if c['id'] == 'lrclib:retained')
         assert retained['plain_lyrics'] == 'Existing draft must remain unchanged'
         assert retained['usage'] == old_lyrics['usage']
-        assert result['asr'] == complete['asr'] and result['alignment'] == complete['alignment']
+        assert result['asr'] == asr
+        if reference_receipt:
+            assert result['alignment'] == alignment and result['alignment_usage'] == [old_lyrics['usage']]
+        else:
+            assert 'alignment' not in result and 'alignment_usage' not in result
         assert conn.execute("SELECT count(*) FROM jobs WHERE kind IN ('recognize','apply','publish')").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM settings WHERE key GLOB 'recognition_usage:*' OR key GLOB 'recognition_attempt:*'").fetchone()[0] == 0
 

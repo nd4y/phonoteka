@@ -122,12 +122,20 @@ def test_embedded_recording_check_without_another_fingerprint(library, monkeypat
     cfg, client, headers, tid, sha, path = library
     reference = '5e03a300-8f90-4ed2-9dc1-4bc48581826f'
     with db.transaction(cfg.db_path) as conn:
+        from test_provider_policy import grant
+        grant(conn)
         meta = json.loads(conn.execute('SELECT metadata FROM tracks WHERE id=?', (tid,)).fetchone()[0])
         meta['duration'] = 240
         meta['tags'].update(title=['Original'], artist=['Artist'], musicbrainz_trackid=[reference.upper()])
         conn.execute('UPDATE tracks SET metadata=? WHERE id=?', (db.encode(meta), tid))
         stored = json.loads(conn.execute('SELECT payload FROM analyses WHERE track_id=?', (tid,)).fetchone()[0])
         stored['candidates'] = [c for c in stored['candidates'] if c.get('provider') == 'coverartarchive']
+        acquired = time.time() - (3600 if outcome == 'not_found' else 1)
+        usage = [{'origin': 'owner_supplied', 'inherited_restrictions': [
+            {'origin': 'provider_acquired', 'provider': 'lrclib', 'data_type': 'lyrics',
+             'allow_cache': True, 'cache_ttl': 600, 'acquired_at': acquired}]}]
+        stored['alignment_usage'] = usage
+        stored['alignment'] = {'state': 'partially_aligned', 'lines': []}
         conn.execute('UPDATE analyses SET payload=? WHERE track_id=?', (db.encode(stored), tid))
     identity = meta['audit']['audio_identity']
     with provider_attempts.recognition_scope(identity, 'previous'):
@@ -159,6 +167,9 @@ def test_embedded_recording_check_without_another_fingerprint(library, monkeypat
     assert calls == ['musicbrainz']
     analysis = client.get('/api/tracks/' + tid).json()['analysis']
     assert analysis['query_source'] == 'embedded_recording_id'
+    refreshed = json.loads(db.fetchone(cfg.db_path, 'SELECT payload FROM analyses WHERE track_id=?', (tid,))['payload'])
+    assert refreshed['alignment_usage'] == usage
+    assert ('alignment' in refreshed) == (outcome != 'not_found')
     found = [c for c in analysis['candidates'] if c['provider'] == 'musicbrainz']
     assert bool(found) == (outcome != 'not_found')
     if found:
