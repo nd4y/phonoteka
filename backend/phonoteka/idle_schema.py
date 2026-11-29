@@ -51,6 +51,7 @@ def install(conn):
     conn.execute('CREATE INDEX IF NOT EXISTS provider_cache_expiry ON provider_cache(expires)')
     conn.execute('CREATE INDEX IF NOT EXISTS provider_cache_provider ON provider_cache(provider)')
     conn.execute('CREATE INDEX IF NOT EXISTS job_items_status ON job_items(job_id,state)')
+    conn.execute("CREATE INDEX IF NOT EXISTS job_items_succeeded_track ON job_items(item_key,job_id) WHERE state='succeeded'")
     # LIKE uses ASCII case-insensitivity by default. Filter keys in this small
     # index before loading unrelated values, preserving existing predicates.
     conn.execute('CREATE INDEX IF NOT EXISTS settings_prefix ON settings(key COLLATE NOCASE)')
@@ -130,9 +131,9 @@ def install(conn):
         WHEN OLD.state='running' AND NEW.state!='running' BEGIN
         INSERT INTO policy_cleanup VALUES('jobs',NEW.id,0) ON CONFLICT(entity,identity) DO UPDATE SET due=0; END''')
     if not conn.execute("SELECT 1 FROM settings WHERE key='alignment_usage_recovery_v1'").fetchone():
-        conn.execute("""UPDATE policy_cleanup SET due=0 WHERE entity='analyses' AND identity IN (
-            SELECT i.item_key FROM jobs j JOIN job_items i ON i.job_id=j.id
-            WHERE j.kind IN ('align','transcribe') AND i.state='succeeded')""")
+        # An unbound alignment can have no surviving job. Queue every analysis
+        # once, without opening its payload in the startup transaction.
+        conn.execute("UPDATE policy_cleanup SET due=0 WHERE entity='analyses'")
         conn.execute("INSERT INTO settings VALUES('alignment_usage_recovery_v1','1')")
     for event, ref in (('INSERT', 'NEW'), ('UPDATE OF value', 'NEW'), ('DELETE', 'OLD')):
         name = event.split()[0].lower()

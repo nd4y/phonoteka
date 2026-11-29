@@ -216,6 +216,8 @@ def evaluate(settings, conn, row, proposal, active):
     metadata = json.loads(row['metadata']); payload = json.loads(proposal['payload']) if proposal else {}
     analysis_row = conn.execute('SELECT * FROM analyses WHERE track_id=?', (row['id'],)).fetchone()
     analysis = json.loads(analysis_row['payload']) if analysis_row and analysis_row['input_sha256'] == row['sha256'] else {}
+    if analysis:
+        provider_policy.restrict_alignment(conn, analysis)
     canonical = lyrics_document.ensure(conn, row)
     review = lyrics_review.current_review(row, lyrics_review.load(conn, row['id']))
     identity = identity_review(conn, row['id'])

@@ -1,5 +1,7 @@
 # Why a field is missing
 
+The folder wizard retries status updates after a temporary connection failure. When the server responds, the warning clears and the progress counters update.
+
 A new search preserves the lyric source and its original retention period. For older entries, Phonoteka recovers this information from the alignment job for the same file revision. If the source cannot be verified or its retention period has expired, checking timestamps requires a fresh reference. The independent transcript is retained.
 
 The catalog, review list and Ready list show relative paths when tracks on the same page share their title and artist. Use the path to choose the intended copy before opening it.

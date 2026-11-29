@@ -177,28 +177,38 @@ def test_expired_cache_is_cleaned_in_analysis_proposal_and_queued_job(client, se
     assert 'Known provider words' not in task['payload']
 
 
-@pytest.mark.parametrize('case', ['current', 'expired', 'different_words', 'different_revision',
-                                  'different_job', 'transcription_only', 'removed_alignment', 'ambiguous'])
+@pytest.mark.parametrize('case', ['current', 'expired', 'unknown_acquisition', 'different_words', 'different_revision', 'wrong_asr_revision',
+                                  'missing_remote', 'no_job', 'different_job', 'transcription_only', 'removed_alignment', 'ambiguous'])
 def test_recover_original_alignment_receipt_from_native_job(client, settings, case):
+    headers = authenticated(client, settings)
     tid, sha = seed(settings)
     now = db.utcnow()
     text = 'fixture verse'
     ref = {'document_id': 'doc', 'words_revision': 'revision'}
-    asr = {'remote_job_id': 'engine-run', 'input_sha256': sha}
-    alignment = {**ref, 'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'coverage': 0.0}
-    data = {'asr': asr, 'candidates': []}
+    asr = {'remote_job_id': 'engine-run', 'input_sha256': 'other' if case == 'wrong_asr_revision' else sha}
+    if case == 'missing_remote':
+        del asr['remote_job_id']
+    lrc = '[00:01.00]' + text
+    alignment = {**ref, 'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'coverage': 0.0, 'lrc': lrc}
+    candidate = {'id': 'alignment:engine-run', 'provider': 'independent_asr', 'kind': 'lyrics', 'lrc': lrc}
+    data = {'asr': asr, 'candidates': [candidate]}
     if case != 'removed_alignment':
         data['alignment'] = alignment
     with db.transaction(settings.db_path) as conn:
         grant(conn)
         usage = policy.candidate_usage(conn, lyrics(), time.time() - (7200 if case == 'expired' else 10))
+        if case == 'unknown_acquisition':
+            del usage['acquired_at']
         item = {'track_id': tid, 'sha256': 'other' if case == 'different_revision' else sha,
                 'reference_sources': {'lrc': {'usage': usage}}, 'lyrics_reference': ref}
         if case != 'expired':
             item['reference_text'] = 'changed words' if case == 'different_words' else text
         result = {'inference_job_id': 'other-run' if case == 'different_job' else 'engine-run',
                   'alignment_coverage': None if case == 'transcription_only' else 0.0}
-        for jid in (['j1', 'j2'] if case == 'ambiguous' else ['j1']):
+        job_ids = [] if case == 'no_job' else ['j1']
+        if case == 'ambiguous':
+            job_ids.append('j2')
+        for jid in job_ids:
             conn.execute("""INSERT INTO jobs(id,kind,state,stage,payload,total,created_at,updated_at)
                 VALUES(?,'align','succeeded','completed',?,1,?,?)""", (jid, db.encode({'items': [item]}), now, now))
             conn.execute('INSERT INTO job_items VALUES(?,?,?,?)', (jid, tid, 'succeeded', db.encode(result)))
@@ -206,13 +216,41 @@ def test_recover_original_alignment_receipt_from_native_job(client, settings, ca
         conn.execute("UPDATE policy_cleanup SET due=NULL")
         conn.execute("DELETE FROM settings WHERE key='alignment_usage_recovery_v1'")
     db.initialize(settings.db_path)
+    response = client.get('/api/tracks/' + tid)
+    assert response.status_code == 200, response.text
+    visible = response.json()['analysis']
+    assert 'alignment' not in visible and visible['asr'] == asr and not visible['candidates']
+    selected = client.post(f'/api/tracks/{tid}/analysis/select', json={'candidate_ids': [candidate['id']]},
+                           headers={**headers, 'If-Match': sha})
+    assert selected.status_code == 422 and selected.json()['code'] == 'candidate_missing', selected.text
     policy.cleanup_batch(settings)
     saved = json.loads(db.fetchone(settings.db_path, 'SELECT payload FROM analyses WHERE track_id=?', (tid,))['payload'])
     assert saved['asr'] == asr
-    assert (saved.get('alignment_usage') == [usage]) == (case in {'current', 'expired', 'removed_alignment'})
+    assert (saved.get('alignment_usage') == [usage]) == (case in {'current', 'expired', 'unknown_acquisition', 'removed_alignment'})
     assert ('alignment' in saved) == (case == 'current')
+    if case == 'current':
+        assert saved['candidates'][0]['usage']['inherited_restrictions'] == [usage]
+    else:
+        assert not saved['candidates']
     db.initialize(settings.db_path)
     assert policy.cleanup_batch(settings)['scanned'] == 0
+
+
+@pytest.mark.parametrize('sources', [[], [{'origin': 'owner_supplied'}], [{'origin': 'preexisting'}]])
+def test_public_alignment_keeps_explicit_local_reference(client, settings, sources):
+    authenticated(client, settings)
+    tid, sha = seed(settings)
+    lrc = '[00:01.00]Local reference'
+    data = {'asr': {'remote_job_id': 'local-run', 'input_sha256': sha},
+            'alignment': {'lrc': lrc}, 'alignment_usage': sources,
+            'candidates': [{'id': 'alignment:local-run', 'provider': 'independent_asr', 'kind': 'lyrics', 'lrc': lrc}]}
+    with db.transaction(settings.db_path) as conn:
+        conn.execute('INSERT INTO analyses VALUES(?,?,?,?)', (tid, sha, db.encode(data), db.utcnow()))
+    response = client.get('/api/tracks/' + tid)
+    assert response.status_code == 200, response.text
+    saved = response.json()['analysis']
+    assert saved['alignment']['lrc'] == saved['candidates'][0]['lrc'] == lrc
+    assert saved['alignment_usage'] == sources
 
 
 def test_inherited_alignment_constraints_cannot_be_laundered_as_local_asr(client, settings):

@@ -132,8 +132,9 @@ def register_values(conn, candidate, usage):
             conn.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, encoded))
 
 
-def _allowed(conn, usage, operation):
-    if any(not _allowed(conn,parent,operation) for parent in usage.get('inherited_restrictions',[]) if isinstance(parent,dict)):
+def _allowed(conn, usage, operation, *, require_acquired_at=False):
+    if any(not _allowed(conn, parent, operation, require_acquired_at=require_acquired_at)
+           for parent in usage.get('inherited_restrictions', []) if isinstance(parent, dict)):
         return False
     if usage.get("origin") in {"preexisting", "owner_supplied"}:
         return True
@@ -143,6 +144,8 @@ def _allowed(conn, usage, operation):
     # manual form or by editing the current provider defaults.
     acquired = usage.get("allow_" + operation, current.get("allow_" + operation, False))
     if operation == 'cache' and not usage.get('embedded_media'):
+        if require_acquired_at and type(usage.get('acquired_at')) not in (int, float):
+            return False
         ttl = min(usage.get('cache_ttl', current.get('cache_ttl', 0)), current.get('cache_ttl', 0))
         if ttl <= 0 or time.time() > usage.get('acquired_at', time.time()) + ttl:
             return False
@@ -416,8 +419,45 @@ def source_states(conn, analysis):
     return sources
 
 
+def restrict_alignment(conn, data):
+    """Use saved reference rights on reads, including while legacy cleanup is pending."""
+    aligned = data.get('alignment') or {}
+    sources = data.get('alignment_usage')
+    # The inference writer records [] explicitly for a reference without extra
+    # restrictions. An older metadata search could omit the entire receipt.
+    if not isinstance(sources, list) or any(
+            not isinstance(source, dict) or not _allowed(conn, source, 'cache', require_acquired_at=True)
+            for source in sources):
+        data.pop('alignment', None)
+        aligned = {}
+
+    candidates = []
+    for candidate in data.get('candidates', []):
+        identity = candidate.get('id', '')
+        if (candidate.get('provider') == 'independent_asr' and identity.startswith('alignment:')
+                and (candidate.get('lrc') or candidate.get('plain_lyrics'))):
+            usage = candidate.get('usage') or {}
+            if usage.get('inherited_restrictions'):
+                if not _allowed(conn, usage, 'cache', require_acquired_at=True):
+                    candidate = {key: value for key, value in candidate.items() if key not in CONTENT_FIELDS}
+                    candidate.update(transient_only=True, policy_review_required=True)
+            else:
+                # Legacy derived lyrics can only inherit from the exact saved
+                # inference and its complete timed text. ASR itself stays independent.
+                remote_id = (data.get('asr') or {}).get('remote_job_id')
+                if (not remote_id or identity != 'alignment:' + remote_id
+                        or not aligned.get('lrc') or candidate.get('lrc') != aligned['lrc']):
+                    continue
+                if sources:
+                    candidate['usage'] = {**(usage or candidate_usage(conn, candidate)),
+                                          'origin': 'provider_acquired', 'inherited_restrictions': sources}
+        candidates.append(candidate)
+    data['candidates'] = candidates
+
+
 def prepare_analysis(conn, data, *, register=True, now=None):
     data = deepcopy(data)
+    restrict_alignment(conn, data)
     now = time.time() if now is None else now
     candidates = []
     for candidate in data.get("candidates", []):
@@ -433,8 +473,6 @@ def prepare_analysis(conn, data, *, register=True, now=None):
             candidate["policy_review_required"] = True
         candidates.append(candidate)
     data["candidates"] = candidates
-    if any(not _allowed(conn,usage,'cache') for usage in data.get('alignment_usage',[]) if isinstance(usage,dict)):
-        data.pop('alignment',None)
     # A fingerprint-derived query also contains provider content. It is not an
     # alternate persistent store for a result whose cache permission is absent.
     if data.get("query_source") == "audio_fingerprint" and any(c.get("provider") == "shazam" and c.get("transient_only") for c in candidates):
@@ -476,6 +514,7 @@ def recover_alignment_usage(conn, track_id, revision, data):
     asr = data.get('asr') or {}
     remote_id = asr.get('remote_job_id')
     if not remote_id or asr.get('input_sha256') != revision:
+        data.pop('alignment', None)
         return
     rows = conn.execute("""SELECT j.payload, json_extract(i.result,'$.alignment_coverage') AS coverage
         FROM job_items i JOIN jobs j ON j.id=i.job_id WHERE i.item_key=? AND i.state='succeeded'

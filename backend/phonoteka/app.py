@@ -1257,7 +1257,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             meta=json.loads(row['metadata'])
             if meta.get('format')=='cue' or meta.get('cue_album_image') or meta.get('input_error'):
                 raise security.error(409,'read_only','Запись в этот файл недоступна')
-            candidates=json.loads(analysis['payload']).get('candidates',[])
+            data = json.loads(analysis['payload'])
+            provider_policy.restrict_alignment(conn, data)
+            candidates = data['candidates']
             chosen=[x for x in candidates if x['id'] in ids]
             if len(chosen)!=len(set(ids)): raise security.error(422,'candidate_missing','Кандидат устарел')
             if len({x['kind'] for x in chosen})!=len(chosen): raise security.error(422,'candidate_conflict','Выберите один вариант каждого типа')
