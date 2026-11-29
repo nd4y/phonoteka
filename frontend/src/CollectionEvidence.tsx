@@ -54,6 +54,7 @@ const labels: Record<string, string> = {
   front_found: "Найдена обложка подтверждённого издания",
   edition_unconfirmed: "Издание не установлено",
   no_front: "Нет лицевой обложки",
+  invalid_cover: "Изображение из каталога не удалось прочитать",
   cover_conflict: "Найдены разные обложки",
   field_locked: "Поле закреплено",
   source_unavailable: "Источник не ответил",
@@ -65,10 +66,14 @@ const labels: Record<string, string> = {
 };
 const time = (ms: number | null) =>
   ms == null ? "—" : (ms / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 3 }) + " с";
+function checkedFiles(report: Report, group: Group) {
+  return Object.values(report.counts[group] || {}).reduce((sum, count) => sum + count, 0);
+}
 export function CollectionEvidence({ id }: { id: string }) {
   const [group, setGroup] = useState<Group>("timing");
   const [offset, setOffset] = useState(0);
   const [report, setReport] = useState<Report | null>(null);
+  const [page, setPage] = useState("");
   const [cycle, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -85,6 +90,7 @@ export function CollectionEvidence({ id }: { id: string }) {
         });
         if (controller.signal.aborted) return;
         setReport(next);
+        setPage(base + "/" + group + "/" + offset);
         setError("");
         if (["running", "queued"].includes(next.state)) timer = setTimeout(() => void read(), 5000);
       } catch (e) {
@@ -136,7 +142,8 @@ export function CollectionEvidence({ id }: { id: string }) {
     }
   }
   const counts = report?.counts[group] || {};
-  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const currentPage = page === base + "/" + group + "/" + offset;
+  const total = report ? checkedFiles(report, group) : 0;
   return (
     <section className="card" aria-label="Проверка недостающих данных">
       <h3>Проверка недостающих данных</h3>
@@ -179,10 +186,11 @@ export function CollectionEvidence({ id }: { id: string }) {
                   setGroup(g);
                 }}
               >
-                {groups[g]}
+                {groups[g]} · {checkedFiles(report, g)}
               </button>
             ))}
           </div>
+          <p>Песня может попасть в несколько разделов. Общий счётчик учитывает её один раз.</p>
           <p>
             {Object.entries(counts)
               .map(([k, n]) => (labels[k] || k) + " · " + n)
@@ -199,7 +207,8 @@ export function CollectionEvidence({ id }: { id: string }) {
                 Записать подтверждённые обложки
               </button>
             )}
-          {report.items.map((item) => (
+          {!currentPage && !error && <p role="status">Загружаю список…</p>}
+          {(currentPage ? report.items : []).map((item) => (
             <details key={item.track_id}>
               <summary>
                 {item.file} · {labels[item.outcome] || item.outcome}

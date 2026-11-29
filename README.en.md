@@ -2,6 +2,8 @@
 
 In a completed folder report, the missing-data check compares lyric timing line by line, checks instrumental performances and finds front covers for the exact release.
 
+When a song needs both artwork and lyrics, the wizard checks both fields in one pass. Each tab shows the number of files checked for that field.
+
 The same report can retry incomplete checks after a catalog service becomes available.
 Searching again preserves the source of the lyrics used to check timestamps.
 
