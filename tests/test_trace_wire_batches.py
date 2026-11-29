@@ -327,3 +327,47 @@ def test_tcp_phase_templates_match_pinned_otlp_for_local_and_exceptional_spans()
         assert tracing._encode_export_batch(spans) == (expected, 0)
     finally:
         provider.shutdown()
+
+
+def test_http_dns_templates_preserve_attribute_order_types_and_parent_flags():
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import NonRecordingSpan, SpanContext, SpanKind, Status, StatusCode, TraceFlags
+
+    provider = TracerProvider(resource=tracing.ServiceResource({'service.name': 'wire-test'}), shutdown_on_exit=False)
+    saved = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(saved))
+    tracer = provider.get_tracer('http-dns')
+    try:
+        for index in range(30):
+            parent = SpanContext(index + 1, index + 10, False, TraceFlags(1 if index % 2 else 3))
+            context = trace.set_span_in_context(NonRecordingSpan(parent))
+            with tracer.start_as_current_span('network.connect', context=context, attributes={'network.transport': 'tcp'}):
+                pass
+            attrs = {'dns.question.name': 'local.test', 'dns.answers.count': 1}
+            if index == 2:
+                attrs = dict(reversed(attrs.items()))
+            elif index == 3:
+                attrs['dns.answers.count'] = True
+            with tracer.start_as_current_span('dns.lookup', context=context, attributes=attrs):
+                pass
+            with tracer.start_as_current_span('http.client', context=context, kind=SpanKind.CLIENT,
+                                              attributes={'http.request.method': 'GET', 'http.route': '/api/get'}) as span:
+                span.set_attribute('http.response.status_code', 503 if index == 7 else 200)
+                if index == 7:
+                    span.set_status(Status(StatusCode.ERROR))
+                elif index == 8:
+                    span.add_event('retry')
+        spans = saved.get_finished_spans()
+        templates = {}
+        with patch.object(tracing, '_encode_span', wraps=tracing._encode_span) as sdk:
+            actual = [tracing._encode_transport_phase(s, templates).SerializeToString() for s in spans]
+            assert 3 < sdk.call_count < len(spans)
+        assert actual == [tracing._encode_span(s).SerializeToString() for s in spans]
+        packets, dropped = tracing._encode_export_batch(spans)
+        assert not dropped and sum(count for _, count in packets) == len(spans)
+        assert flattened(parsed(packets)) == flattened([tracing.encode_spans(spans)])
+    finally:
+        provider.shutdown()
