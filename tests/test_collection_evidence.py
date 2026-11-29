@@ -1,13 +1,28 @@
+import base64
+from dataclasses import replace
 import json
+import uuid
+
+import pytest
 
 from phonoteka import collection_evidence as evidence, db, edition_artwork, enrichment_gaps, media
+from phonoteka import preparation
 from phonoteka.timing_comparison import summarize
 from phonoteka.timing_comparison import recover_unique_lines
 from test_audio_check import report, settings
+from test_backend import drain
 from test_confirmed_fields import library
+from test_provider_policy import grant
 
 RID='a41c0976-8770-488b-9f70-869949fcade6'
 ED='46e015b7-53bd-4521-bade-b765a0f9fc12'
+
+
+def allow_folder_check(cfg):
+    with db.transaction(cfg.db_path) as conn:
+        run = preparation.load(conn)
+        run['autofill'] = True
+        preparation.save(conn, run)
 
 
 def test_signed_line_diagnostics_keep_missing_and_silent_rows_distinct():
@@ -64,11 +79,7 @@ def test_report_requires_current_manifest_csrf_and_idempotently_starts_real_queu
     url=base.removesuffix('audio-check')+'evidence'
     assert client.get(url).json()['state']=='idle'
     assert client.post(url,json={}).status_code!=202
-    with db.transaction(cfg.db_path) as conn:
-        from phonoteka import preparation
-        run=preparation.load(conn)
-        run['autofill']=True
-        preparation.save(conn,run)
+    allow_folder_check(cfg)
     started=client.post(url,headers=headers)
     assert started.status_code==202,started.text
     job=started.json()['job_id']
@@ -78,23 +89,26 @@ def test_report_requires_current_manifest_csrf_and_idempotently_starts_real_queu
     assert frozen['kind']==evidence.KIND and item['sha256']==sha
     assert client.get(url).json()['total']==1 and media.sha256_file(path)==sha
     assert client.get(url+'/covers').status_code==409
-    from test_backend import drain
     drain(cfg)
     checked=client.get(url+'?group=cover').json()
     assert checked['state']=='succeeded' and checked['completed']==1 and checked['failed']==0
-    assert checked['counts']=={'cover':{'edition_unconfirmed':1}}
+    expected_counts = {'cover': {'edition_unconfirmed': 1}, 'timing': {'asr_unavailable': 1}}
+    assert checked['counts'] == expected_counts
+    timed, = client.get(url+'?group=timing').json()['items']
+    assert timed['track_id'] == tid and timed['outcome'] == 'asr_unavailable'
+    assert client.get(url+'?group=timing&offset=1').json()['items'] == []
     assert client.get(url+'/covers').json()=={'tokens':{}}
     assert media.sha256_file(path)==sha
     assert client.post(url+'/retry?expected_round=0',headers=headers).status_code==409
     with db.transaction(cfg.db_path) as conn:
-        conn.execute('UPDATE job_items SET result=? WHERE job_id=? AND item_key=?',
-                     (db.encode({'group':'cover','outcome':'source_unavailable','code':'provider_cooldown','revision':sha}),job,tid))
+        conn.execute("""UPDATE job_items SET result=json_set(result,'$.outcome','source_unavailable',
+                     '$.code','provider_cooldown') WHERE job_id=? AND item_key=?""", (job,tid))
     assert client.get(url).json()['retryable']==1
     assert client.post(url+'/retry?expected_round=0',headers=headers).status_code==202
     assert client.post(url+'/retry?expected_round=0',headers=headers).json()['round']==1
     assert client.get(url).json()['completed']==0
     drain(cfg)
-    assert client.get(url).json()['counts']=={'cover':{'edition_unconfirmed':1}}
+    assert client.get(url).json()['counts'] == expected_counts
     assert client.get(url).json()['completed']==1 and media.sha256_file(path)==sha
 
 
@@ -108,6 +122,206 @@ def test_renewal_requires_an_existing_reference_and_original_permission():
     assert not evidence.expired_timing({**a,'alignment_usage':[]})
     assert not evidence.expired_timing({**a,'candidates':[{**c,'usage':{**usage,'allow_cache':False}}]})
     assert not evidence.expired_timing({**a,'candidates':[{**c,'instrumental_claim':True}]})
+
+
+@pytest.mark.parametrize('vocal_credit', [False, True])
+def test_instrumental_checked_beside_missing_cover_but_only_explicit_performance_counts(request, monkeypatch, vocal_credit):
+    from mutagen.flac import FLAC
+    from test_recognition_audit import generated
+
+    def tagged_recording(cfg):
+        # The standard two-second fixture is too short for a trusted embedded recording ID.
+        path = generated(cfg)
+        tag = FLAC(path)
+        tag['artist'] = ['Artist']
+        tag['musicbrainz_trackid'] = [RID]
+        tag.save()
+        return path
+
+    monkeypatch.setattr('test_confirmed_fields.synthetic', tagged_recording)
+    cfg, client, headers, tid, sha, path, base = request.getfixturevalue('report')
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    with db.transaction(cfg.db_path) as conn:
+        grant(conn, 'musicbrainz', 'metadata')
+        meta = json.loads(conn.execute('SELECT metadata FROM tracks WHERE id=?', (tid,)).fetchone()[0])
+        assert evidence.embedded_recording_id(meta) == RID
+        analysis = json.loads(conn.execute('SELECT payload FROM analyses WHERE track_id=?', (tid,)).fetchone()[0])
+        claim, = analysis['candidates']
+        claim.update(lrc='', plain_lyrics='', instrumental_claim=True)
+        conn.execute('UPDATE analyses SET payload=? WHERE track_id=?', (db.encode(analysis), tid))
+
+    calls = []
+    async def recording(self, provider, address, params):
+        assert provider == 'musicbrainz' and address.endswith('/recording/' + RID)
+        calls.append(address)
+        works = [{'type': 'performance', 'target-type': 'work', 'work': {'id': ED}, 'attributes': ['instrumental']}]
+        if vocal_credit:
+            works.append({'type': 'vocal', 'target-type': 'artist'})
+        return {'id': RID, 'artist-credit': [{'name': 'Artist'}], 'title': 'Original',
+                'length': round(meta['duration'] * 1000), 'relations': works}
+    monkeypatch.setattr(evidence.Providers, 'get', recording)
+    assert client.post(url, headers=headers).status_code == 202
+    drain(replace(cfg, external_metadata=True))
+    page = client.get(url + '?group=instrumental').json()
+    expected = 'vocal_credit' if vocal_credit else 'instrumental_confirmed'
+    assert page['state'] == 'succeeded' and page['completed'] == page['total'] == 1
+    assert page['counts'] == {'cover': {'edition_unconfirmed': 1}, 'instrumental': {expected: 1}}
+    row, = page['items']
+    assert row['track_id'] == tid and row['outcome'] == expected and len(calls) == 1
+    saved = json.loads(db.fetchone(cfg.db_path, 'SELECT metadata FROM tracks WHERE id=?', (tid,))['metadata'])
+    assert enrichment_gaps.verified_instrumental(saved) == (not vocal_credit)
+    assert not saved.get('has_art') and not saved.get('lrc') and media.sha256_file(path) == sha
+    assert client.get(url + '/covers').json() == {'tokens': {}}
+
+
+def test_retry_secondary_group_preserves_conclusive_sibling_and_is_bound_to_input_sha(report):
+    cfg, client, headers, tid, sha, path, base = report
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    identity = client.post(url, headers=headers).json()['job_id']
+    drain(cfg)
+    original = {'group': 'cover', 'outcome': 'no_front', 'revision': sha}
+    cutoff = {'group': 'timing', 'outcome': 'source_unavailable', 'code': 'rate_limited', 'revision': sha}
+    result = {**original, 'additional': [cutoff]}
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute('UPDATE job_items SET result=? WHERE job_id=? AND item_key=?', (db.encode(result), identity, tid))
+    pending = client.get(url).json()
+    assert pending['retryable'] == 1 and pending['counts']['timing'] == {'source_unavailable': 1}
+    assert client.post(url + '/retry?expected_round=0', headers=headers).status_code == 202
+    drain(cfg)
+    finished = client.get(url).json()
+    assert finished['retryable'] == 0 and finished['completed'] == finished['total'] == 1
+    assert finished['counts'] == {'cover': {'no_front': 1}, 'timing': {'asr_unavailable': 1}}
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute('UPDATE job_items SET result=? WHERE job_id=? AND item_key=?', (db.encode(result), identity, tid))
+        conn.execute('UPDATE tracks SET sha256=? WHERE id=?', ('9' * 64, tid))
+    assert client.get(url).json()['retryable'] == 0
+    assert client.post(url + '/retry?expected_round=1', headers=headers).status_code == 409
+    assert media.sha256_file(path) == sha
+
+
+@pytest.mark.parametrize('cover_case', ['unknown-edition', 'invalid-cover', 'decoder-busy'])
+def test_partial_timing_diagnostics_survive_missing_art_and_album_without_writing_lyrics(report, monkeypatch, cover_case):
+    cfg, client, headers, tid, sha, path, base = report
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    fetch_cover = cover_case != 'unknown-edition'
+    if fetch_cover:
+        monkeypatch.setattr(edition_artwork, 'edition_id', lambda *args: ED)
+        async def invalid_image(self, provider, address, params=None, *, binary=False, headers=None):
+            assert provider == 'coverartarchive'
+            if binary:
+                return base64.b64encode(b'broken image body').decode('ascii')
+            return {'images':[{'front':True,'approved':True,'image':'https://example.test/invalid.jpg'}]}
+        monkeypatch.setattr(evidence.Providers, 'get', invalid_image)
+    job = str(uuid.uuid4())
+    stamp = db.utcnow()
+    with db.transaction(cfg.db_path) as conn:
+        analysis = json.loads(conn.execute('SELECT payload FROM analyses WHERE track_id=?', (tid,)).fetchone()[0])
+        analysis['candidates'][0]['lrc'] = '[00:00.10]Тихая река\n[00:01.20]Синие волны'
+        analysis['asr'] = {'input_sha256': sha, 'remote_job_id': 'words-fixture', 'engine': 'gigaam',
+                           'language': 'ru', 'word_probabilities': False, 'words': [
+                               {'word':'тихая', 'start':.1, 'end':.3}, {'word':'река', 'start':.3, 'end':.6}]}
+        conn.execute('UPDATE analyses SET payload=? WHERE track_id=?', (db.encode(analysis), tid))
+        conn.execute("""INSERT INTO jobs(id,kind,state,stage,payload,total,created_at,updated_at)
+                        VALUES(?,'transcribe','succeeded','completed',?,1,?,?)""",
+                     (job, db.encode({'items':[{'track_id':tid,'sha256':sha}]}), stamp, stamp))
+        conn.execute('INSERT INTO job_items VALUES(?,?,?,?)',
+                     (job, tid, 'succeeded', db.encode({'inference_job_id':'words-fixture'})))
+    started = client.post(url, headers=headers)
+    assert started.status_code == 202
+    worker_cfg = replace(cfg, external_metadata=fetch_cover)
+    if cover_case == 'decoder-busy':
+        from phonoteka import artwork
+        ident = started.json()['job_id']
+        with monkeypatch.context() as blocked:
+            blocked.setattr(artwork, 'acquire_slot', lambda: False)
+            drain(worker_cfg)
+        paused = client.get(url).json()
+        assert paused['state'] == 'queued' and paused['retry_at']
+        item = db.fetchone(cfg.db_path,'SELECT state,result FROM job_items WHERE job_id=? AND item_key=?',(ident,tid))
+        checkpoint = json.loads(item['result'])
+        assert item['state'] == 'deferred' and checkpoint['additional'][0]['timing']['anchored'] == 1
+        # Make the decoder retry due without sleeping. A successful sibling must not run again.
+        with db.transaction(cfg.db_path) as conn:
+            conn.execute("UPDATE jobs SET payload=json_set(payload,'$.retry_at',0) WHERE id=?", (ident,))
+        def no_second_comparison(*args, **kwargs):
+            pytest.fail('timing comparison repeated while retrying the image decoder')
+        monkeypatch.setattr(evidence.audio_check, 'compare', no_second_comparison)
+    drain(worker_cfg)
+    page = client.get(url + '?group=timing').json()
+    cover_outcome = 'invalid_cover' if fetch_cover else 'edition_unconfirmed'
+    assert page['state'] == 'succeeded' and page['completed'] == 1 and page['failed'] == 0
+    assert page['counts'] == {'cover': {cover_outcome: 1}, 'timing': {'partial': 1}}
+    row, = page['items']
+    assert row['timing']['anchored'] == 1 and row['timing']['lines'] == 2
+    assert [line['line'] for line in row['timing']['line_details']] == [1,2]
+    assert not client.get('/api/tracks/' + tid).json().get('lrc')
+    assert media.sha256_file(path) == sha and client.get(url + '/covers').json() == {'tokens': {}}
+
+
+def test_resume_after_worker_restart_preserves_retry_code_and_completed_sibling(report):
+    from phonoteka.worker import Worker
+    cfg, client, headers, tid, sha, path, base = report
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    identity = client.post(url, headers=headers).json()['job_id']
+    previous = {'group':'cover','outcome':'source_unavailable','code':'rate_limited',
+                'revision':sha,'additional':[{'group':'timing','outcome':'reference_unavailable','revision':sha}]}
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute("UPDATE jobs SET state='running' WHERE id=?", (identity,))
+        conn.execute("INSERT INTO job_items VALUES(?,?, 'running',?)", (identity,tid,db.encode(previous)))
+    Worker(cfg).recover_jobs()
+    checkpoint = db.fetchone(cfg.db_path, 'SELECT state,result FROM job_items WHERE job_id=? AND item_key=?', (identity,tid))
+    assert checkpoint['state'] == 'deferred' and json.loads(checkpoint['result'])['code'] == 'rate_limited'
+    resumed = client.post('/api/jobs/'+identity+'/resume', headers=headers)
+    assert resumed.status_code == 200, resumed.text
+    drain(cfg)
+    page = client.get(url).json()
+    assert page['state'] == 'succeeded' and page['total'] == page['completed'] == 1
+    assert page['counts'] == {'cover':{'edition_unconfirmed':1}, 'timing':{'reference_unavailable':1}}
+    assert page['retryable'] == 0 and media.sha256_file(path) == sha
+
+
+def test_v2_report_backfills_omitted_groups_and_files_from_original_scan_only(report):
+    cfg, client, headers, tid, sha, path, base = report
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    identity = client.post(url, headers=headers).json()['job_id']
+    drain(cfg)
+    other, changed, unscanned = (str(uuid.uuid4()) for _ in range(3))
+    with db.transaction(cfg.db_path) as conn:
+        run = preparation.load(conn)
+        scan_page = 'fill_page:' + run['scan_id'] + ':0'
+        meta = json.loads(conn.execute('SELECT metadata FROM tracks WHERE id=?', (tid,)).fetchone()[0])
+        # Version 2 omitted songs with an existing cover but no album or synced lyrics.
+        meta['has_art'] = True
+        stamp = db.utcnow()
+        for index, song in enumerate((other, changed, unscanned)):
+            revision = '9' * 64 if song == changed else sha
+            conn.execute('INSERT INTO tracks(id,relative_path,sha256,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+                         (song, f'additional-{index}.flac', revision, db.encode({**meta, 'sha256': revision}), stamp, stamp))
+            conn.execute("""INSERT INTO analyses(track_id,input_sha256,payload,updated_at)
+                            SELECT ?,?,payload,updated_at FROM analyses WHERE track_id=?""", (song, revision, tid))
+        conn.execute('UPDATE settings SET value=? WHERE key=?', (db.encode([[tid,sha], [other,sha], [changed,sha]]), scan_page))
+        conn.execute("UPDATE jobs SET payload=json_set(payload,'$.evidence_version',2) WHERE id=?", (identity,))
+        conn.execute('UPDATE job_items SET result=? WHERE job_id=? AND item_key=?',
+                     (db.encode({'group':'cover','outcome':'no_front','revision':sha}), identity, tid))
+    # Old conclusive cover remains readable while suggestions omitted in v2 are offered.
+    previous = client.get(url + '?group=cover').json()
+    assert previous['counts'] == {'cover': {'no_front': 1}} and previous['items'][0]['track_id'] == tid
+    assert previous['retryable'] == 2
+    first = client.post(url + '/retry?expected_round=0', headers=headers)
+    assert first.status_code == 202, first.text
+    assert client.post(url + '/retry?expected_round=0', headers=headers).json() == first.json()
+    drain(cfg)
+    result = client.get(url + '?group=timing').json()
+    assert result['state'] == 'succeeded' and result['completed'] == result['total'] == 2
+    assert result['counts'] == {'cover': {'no_front': 1}, 'timing': {'asr_unavailable': 2}}
+    assert [song['track_id'] for song in result['items']] == [other, tid]
+    assert [song['track_id'] for song in client.get(url + '?group=timing&offset=1').json()['items']] == [tid]
+    assert result['retryable'] == 0 and media.sha256_file(path) == sha
 
 
 def test_redacted_fingerprint_can_neither_identify_nor_contradict_on_missing_tags(monkeypatch):

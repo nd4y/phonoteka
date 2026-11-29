@@ -251,13 +251,22 @@ class Worker:
                 # neither a running checkpoint nor a denial loses its handle.
                 result={**{name:saved[name] for name in ('inference_job_id','model','model_revision','profile_revision') if name in saved},**result}
             control=conn.execute(f'SELECT {automation.CONTROL_COLUMNS} FROM jobs WHERE id=?',(job_id,)).fetchone()
+            # Field checks share one file checkpoint. A provider retry must not
+            # erase its sibling's conclusive result before the worker reads it.
+            if previous and control and control['kind']=='collection_evidence' and state=='running':
+                result = saved
             reason=automation.grant_reason(conn,control) if control and not control['cancel_requested'] else None
             # An unbegun effect denied by its grant remains pending. A real
             # media/provider failure and an interrupted journal remain facts.
             if reason and (result.get('code') in automation.AUTHORIZATION_REASONS|{'cancelled','media_cancelled'} or state=='cancelled'):
                 if state!='interrupted' and not result.get('recovery_required'):
                     if previous and previous['state'] in {'succeeded','failed','conflict','needs_review'}:return
-                    result={**(json.loads(previous['result']) if previous else {}),**result,'code':reason}
+                    if control['kind']=='collection_evidence' and previous and saved.get('group') and saved.get('revision'):
+                        # The grant receipt is stored on the job. This file's
+                        # provider error still determines which field to retry.
+                        result=saved
+                    else:
+                        result={**(saved if previous else {}),**result,'code':reason}
                     state='deferred'
                     automation.wait_for_authorization(conn,job_id,reason)
             conn.execute("INSERT INTO job_items VALUES(?,?,?,?) ON CONFLICT(job_id,item_key) DO UPDATE SET state=excluded.state,result=excluded.result", (job_id,key,state,db.encode(result)))
@@ -1394,7 +1403,10 @@ class Worker:
                         continue
                     for item in conn.execute("SELECT item_key,result FROM job_items WHERE job_id=? AND state='running'", (job['id'],)).fetchall():
                         result = json.loads(item['result'])
-                        result.update(code='worker_restarted', recovery='awaiting_resume')
+                        # Job state describes the restart. Keep an existing
+                        # per-field result and its original retry classification.
+                        if job['kind'] != 'collection_evidence' or not (result.get('group') and result.get('revision')):
+                            result.update(code='worker_restarted', recovery='awaiting_resume')
                         conn.execute("UPDATE job_items SET state='deferred',result=? WHERE job_id=? AND item_key=?", (db.encode(result),job['id'],item['item_key']))
                     payload = json.loads(job['payload'])
                     payload['pause_requested'] = True

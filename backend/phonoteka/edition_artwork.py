@@ -89,7 +89,11 @@ def library_front(settings, identity):
                 return {'id':'caa:'+identity, 'release_id':identity,'provider':'coverartarchive','kind':'cover',
                         'source_url':'https://coverartarchive.org/release/'+identity, 'usage':usage,'cover':cover,
                         'match':{'state':'needs_review','reasons':['confirm_release']}}
-            except (OSError, media.MediaError):
+            except media.MediaError as exc:
+                if exc.code == 'artwork_busy' and exc.retryable:
+                    raise
+                continue
+            except OSError:
                 continue
     return None
 
