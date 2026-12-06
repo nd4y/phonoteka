@@ -60,6 +60,23 @@ def test_attempt_sweep_preserves_strict_stale_and_retention_boundaries(client, s
     assert db.setting(settings.db_path, 'provider_attempt:no-finish') is not None
 
 
+def test_expiring_attempt_reads_only_due_rows(client, settings):
+    now = 1800000000
+    with db.transaction(settings.db_path) as conn:
+        for index in range(5000):
+            put(conn, str(index), finished_at=now, padding='x' * 4096)
+        put(conn, 'expiring', finished_at=now-attempts.RETENTION_SECONDS+.5)
+        plan = conn.execute('EXPLAIN QUERY PLAN ' + attempts.ATTEMPTS_DUE_SQL, (now+1,)).fetchall()
+    assert any('SEARCH' in row[-1] and attempts.ATTEMPT_DEADLINE_INDEX in row[-1] for row in plan)
+    attempts.recover_stale(settings, now=now)
+    before = reads()
+    attempts.recover_stale(settings, now=now+1)
+    assert reads()-before < 2 * 1024**2
+    assert db.setting(settings.db_path, 'provider_attempt:expiring') is None
+    assert db.setting(settings.db_path, 'provider_attempt:4999') is not None
+    assert db.fetchone(settings.db_path, 'SELECT due FROM attempt_sweep_schedule')['due'] == now+attempts.RETENTION_SECONDS
+
+
 def test_attempt_schedule_survives_restart_and_legacy_edits_and_rolls_back(client, settings):
     now = 1800000010
     with db.transaction(settings.db_path) as conn:

@@ -66,6 +66,8 @@ def install(conn):
     # LIKE uses ASCII case-insensitivity by default. Filter keys in this small
     # index before loading unrelated values, preserving existing predicates.
     conn.execute('CREATE INDEX IF NOT EXISTS settings_prefix ON settings(key COLLATE NOCASE)')
+    from . import provider_attempts
+    provider_attempts.install_deadline_index(conn)
     conn.execute('CREATE TABLE IF NOT EXISTS attempt_sweep_schedule (singleton INTEGER PRIMARY KEY CHECK(singleton=1), due REAL)')
     conn.execute('INSERT OR IGNORE INTO attempt_sweep_schedule VALUES(1,0)')
     for event, name, condition in (
