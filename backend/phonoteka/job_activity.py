@@ -10,7 +10,7 @@ import math
 import re
 import time
 
-from . import db, processing_activity
+from . import db, processing_activity, worker_liveness
 
 
 EVENT_KINDS = {
@@ -348,7 +348,7 @@ def snapshot(settings, row, limit=80, after=0):
                     "action": phases.get(item['item_key'],ACTIONS.get(row["kind"], "Обработка файла")),
                     "started_at": starts.get(item["item_key"]),
                 })
-    heartbeat = _object(db.setting(settings.db_path, 'worker_heartbeat', '{}'))
+    heartbeat = worker_liveness.read(settings.db_path)
     measurements = processing_activity.project(events, rows, heartbeat, time.time(), job_running=row['state']=='running')
     for measured in measurements['stage_history']:
         track = tracks.get(measured['track_id'])

@@ -13,7 +13,7 @@ import time
 from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import db, media, security
+from . import db, media, publication_signal, security
 from .telemetry import policy_denied
 
 OPERATIONS = ("fetch", "cache", "embed", "export", "derived_analysis")
@@ -587,6 +587,7 @@ def _clean_cached_job(conn, row):
         conn.execute("UPDATE jobs SET state=?,stage='cancelled',cancel_requested=1,error='provider_policy_expired',updated_at=? WHERE id=?",
                      (state, db.utcnow(), row["id"]))
         db.event(conn, "job_cancel_requested", {"job_id": row["id"], "code": "provider_policy_expired"})
+        publication_signal.mark(conn, row["kind"], state)
     return 1
 
 
@@ -599,7 +600,7 @@ def cleanup_cache(settings):
                 conn.execute("DELETE FROM provider_cache WHERE provider=?", (provider,))
     changed = _cleanup_table(settings, "analyses", "track_id,input_sha256,payload", "1", _clean_cached_analysis)
     _cleanup_table(settings, "proposals", "id,payload", "1", _clean_cached_proposal)
-    _cleanup_table(settings, "jobs", "id,payload,state,completed", "state!='running'", _clean_cached_job)
+    _cleanup_table(settings, "jobs", "id,payload,kind,state,completed", "state!='running'", _clean_cached_job)
     _cleanup_table(settings, "settings", "key,value", "key LIKE 'release_review:%'", _clean_release_review)
     return {"analyses_cleaned": changed, "music_deleted": False, "rollback_versions_deleted": False}
 
@@ -676,7 +677,7 @@ def cleanup_batch(settings, *, limit=32, now=None):
         for entry in due:
             entity, identity = entry['entity'], entry['identity']
             key, column, clean = tables[entity]
-            columns = key + ',' + column + (',state,completed' if entity == 'jobs' else '')
+            columns = key + ',' + column + (',kind,state,completed' if entity == 'jobs' else '')
             if entity == 'analyses':
                 columns += ',input_sha256'
             row = conn.execute(f'SELECT {columns} FROM {entity} WHERE {key}=?', (identity,)).fetchone()

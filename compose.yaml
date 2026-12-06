@@ -17,6 +17,7 @@ x-common: &common
 x-env: &env
   APP_URL: ${APP_URL:?Set the HTTPS URL}
   STATE_DIR: /state
+  PHONOTEKA_RUNTIME_DIR: /run/phonoteka
   WORK_ROOT: /work
   SOURCE_ROOT: /original
   PUBLICATION_ROOT: /publication
@@ -46,6 +47,7 @@ services:
     mem_limit: 512m
     cpu_shares: 256
     volumes:
+      - runtime:/run/phonoteka
       - type: bind
         source: ${METRICS_TOKEN_FILE:?Set a dedicated scrape token file}
         target: /run/secrets/metrics_token
@@ -80,7 +82,7 @@ services:
     command: [python, -m, phonoteka.worker]
     environment: *env
     healthcheck:
-      test: [CMD, python, -m, phonoteka.worker, --health]
+      test: [CMD, python, -m, phonoteka.worker_liveness]
       interval: 30s
       timeout: 5s
       start_period: 30s
@@ -88,6 +90,7 @@ services:
     mem_limit: 1536m
     cpu_shares: 128
     volumes:
+      - runtime:/run/phonoteka
       - type: bind
         source: ${METRICS_TOKEN_FILE:?}
         target: /run/secrets/metrics_token
@@ -157,3 +160,10 @@ services:
         target: /run/secrets/inference_key
         read_only: true
         bind: { create_host_path: false }
+volumes:
+  runtime:
+    name: ${PHONOTEKA_RUNTIME_VOLUME:-phonoteka-runtime}
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=${PUID:-10001},gid=${PGID:-10001},mode=0750,nosuid,nodev,noexec"

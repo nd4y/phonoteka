@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import os
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -92,36 +93,116 @@ def test_native_publication_replaces_only_after_confirmation(scenario):
     assert media.sha256_file(target) == before
 
 
-def test_idle_delivery_reads_only_catalogue_revision_and_wakes_on_publication(scenario, monkeypatch):
-    delivery = scenario.delivery()
-    delivery.ready.mkdir(parents=True, exist_ok=True)
-    get = delivery.catalogue.get
+def test_event_consumer_waits_without_rereading_api_ledger_or_status(scenario, monkeypatch, tmp_path):
+    stop = threading.Event()
     reads = []
+    ledger_reads = []
+    status_writes = []
+    waits = []
+    get = sync.Catalogue.get
+    read_json = sync.read_json
+    journal = media._journal
 
-    def observe(path, **params):
+    def observe(catalogue, path, **params):
         reads.append(path)
-        return get(path, **params)
+        if path == "/api/jobs":
+            assert params["settled_publication"] == "true"
+        return get(catalogue, path, **params)
 
-    monkeypatch.setattr(delivery.catalogue, "get", observe)
-    assert delivery.cycle()["registered"] == 0
-    assert "/api/jobs" in reads
-    revision = delivery.state["publication_revision"]
-    reads.clear()
-    assert delivery.cycle()["registered"] == 0
-    assert reads == ["/api/jobs/publication-revision"]
+    def observe_ledger(path):
+        ledger_reads.append(path.name)
+        return read_json(path)
 
-    # Changes outside the publication queue do not invalidate the receipt.
-    run_job(scenario.client, scenario.headers, scenario.settings, "scan")
-    reads.clear()
-    assert delivery.cycle()["registered"] == 0
-    assert reads == ["/api/jobs/publication-revision"]
-    assert delivery.state["publication_revision"] == revision
+    def observe_status(path, document):
+        if path == scenario.state / "status.json":
+            status_writes.append(document["delivered_count"])
+        return journal(path, document)
 
-    scenario.publish()
-    reads.clear()
-    assert delivery.cycle()["delivered_count"] == 1
-    assert "/api/jobs" in reads
-    assert delivery.state["publication_revision"] != revision
+    class Watch:
+        def __init__(self, directory):
+            assert directory == tmp_path
+
+        def __enter__(self):
+            assert not reads
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def barrier(self):
+            pass
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            assert timeout is None
+            assert ledger_reads == ["state.json"]
+            if len(waits) == 1:
+                assert status_writes == [0]
+                assert "/api/jobs" in reads
+                before = reads.copy()
+                run_job(scenario.client, scenario.headers, scenario.settings, "scan")
+                scenario.publish()
+                assert reads == before
+                assert status_writes == [0]
+                return True
+            assert status_writes == [0, 1]
+            stop.set()
+            return False
+
+    monkeypatch.setattr(sync.Catalogue, "get", observe)
+    monkeypatch.setattr(sync, "read_json", observe_ledger)
+    monkeypatch.setattr(media, "_journal", observe_status)
+    monkeypatch.setattr(sync, "runtime_directory", lambda: tmp_path)
+    monkeypatch.setattr(sync, "PublicationWatch", Watch)
+    assert sync.run_delivery(scenario.config, scenario.state, scenario.client, stop=stop) == 0
+    assert waits == [None, None]
+    state = read_json(scenario.state / "state.json")
+    assert state["delivered_count"] == 1 and not state["queue"]
+    record = state["tracks"][scenario.track]
+    assert media.sha256_file(scenario.music / record["path"]) == record["sha256"]
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+def test_consumer_retries_only_real_pending_work_and_drains_bounded_successes(tmp_path, monkeypatch, temporary):
+    stop = threading.Event()
+    waits = []
+    delivered_counts = [0, 8, 10] if temporary else [8, 10]
+
+    class Delivery:
+        def __init__(self, *_):
+            self.state = {"delivered_count": 0}
+
+        def cycle(self):
+            count = delivered_counts.pop(0)
+            self.state["delivered_count"] = count
+            return {"observed_at": 0, "state": "watching", "delivered_count": count,
+                    "eligible_changes": 10 - count, "deferred": {"fixture": "destination_busy"} if count == 0 else {}}
+
+    class Watch:
+        def barrier(self):
+            pass
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            if timeout is None:
+                assert not delivered_counts
+                stop.set()
+            return False
+
+    monkeypatch.setattr(sync, "runtime_directory", lambda: tmp_path)
+    monkeypatch.setattr(sync, "PublicationWatch", lambda _: sync.nullcontext(Watch()))
+    monkeypatch.setattr(sync, "Delivery", Delivery)
+    assert sync.run_delivery({}, tmp_path, None, stop=stop) == 0
+    assert waits == ([sync.RETRY_INITIAL, None] if temporary else [None])
+
+
+def test_health_requires_active_writer_but_not_recent_idle_status(tmp_path):
+    (tmp_path / "status.json").write_text('{"state":"watching","observed_at":0}', encoding="utf-8")
+    with (tmp_path / "writer.lock").open("w") as writer:
+        assert not sync.delivery_healthy(tmp_path)
+        sync.fcntl.flock(writer.fileno(), sync.fcntl.LOCK_EX)
+        assert sync.delivery_healthy(tmp_path)
+    assert not sync.delivery_healthy(tmp_path)
 
 
 def test_existing_ledger_gains_idle_receipt_without_recopying_or_rebinding(scenario, monkeypatch):
