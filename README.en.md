@@ -1,5 +1,7 @@
 # phonoteka
 
+The processing screen stops refreshing when there is no work to observe. The ASR queue wakes when a new job is committed. Music delivery checks the publication history revision and reads job details when it changes.
+
 In a completed folder report, the missing-data check compares lyric timing line by line, checks instrumental performances and finds front covers for the exact release.
 
 When a song needs both artwork and lyrics, the wizard checks both fields in one pass. Each tab shows the number of files checked for that field.

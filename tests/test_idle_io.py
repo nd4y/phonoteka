@@ -315,3 +315,213 @@ def test_analysis_projection_rolls_back_and_cannot_bypass_schema_guard(client, s
             conn.execute('DELETE FROM track_status')
         with pytest.raises(sqlite3.IntegrityError, match='schema_write_guard'):
             conn.execute('DELETE FROM provider_cache_status')
+
+
+@pytest.fixture
+def idle_worker(settings):
+    from phonoteka.worker import Worker
+    db.initialize(settings.db_path, settings=settings)
+    worker = Worker(settings)
+    try:
+        yield worker
+    finally:
+        worker.close_idle_probe()
+        worker.pool.shutdown(wait=True)
+
+
+def queue_idle_job(settings, identity, payload=None, *, state='queued'):
+    with db.transaction(settings.db_path) as conn:
+        epoch = int(conn.execute("SELECT value FROM settings WHERE key='auth_epoch'").fetchone()[0])
+        insert_job(conn, identity, payload or {}, state=state)
+        conn.execute('UPDATE jobs SET auth_epoch=? WHERE id=?', (epoch, identity))
+
+
+def test_empty_claim_never_reads_historical_payload_or_enters_writer(settings, idle_worker, monkeypatch):
+    with db.transaction(settings.db_path) as conn:
+        for number in range(12):
+            insert_job(conn, f'large-finished-{number}', {'items': ['x' * 262144]})
+    idle_worker.idle_rows('SELECT 1')
+    connection = idle_worker.idle_probe
+
+    def authorize(action, table, column, *_):
+        if action == sqlite3.SQLITE_READ and table == 'jobs' and column == 'payload':
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    connection.set_authorizer(authorize)
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError('An empty queue must not reserve the SQLite writer')
+
+    monkeypatch.setattr(db, 'transaction', forbidden)
+    for _ in range(4):
+        assert idle_worker.claim_job() is None
+        assert idle_worker.idle_probe is connection
+        assert not connection.in_transaction
+    with pytest.raises(sqlite3.OperationalError, match='readonly'):
+        idle_worker.idle_rows('CREATE TABLE forbidden_idle_write(value)')
+
+
+def test_idle_probe_sees_external_enqueue_across_threads_without_pinning_wal(settings, idle_worker):
+    from concurrent.futures import ThreadPoolExecutor
+    assert idle_worker.claim_job() is None
+    connection = idle_worker.idle_probe
+    queue_idle_job(settings, 'new-work', {'items': []})
+    with db.connect(settings.db_path) as conn:
+        assert conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        claimed = executor.submit(idle_worker.claim_job).result(timeout=3)
+    assert claimed['id'] == 'new-work'
+    assert idle_worker.idle_probe is connection and not connection.in_transaction
+    assert db.fetchone(settings.db_path, "SELECT state FROM jobs WHERE id='new-work'")['state'] == 'running'
+    assert db.fetchone(settings.db_path, "SELECT count(*) n FROM events WHERE kind='job_started'")['n'] == 1
+
+
+def test_idle_probe_preserves_retry_deadline_and_expired_paused_grant(settings, idle_worker):
+    now = time.time()
+    with db.transaction(settings.db_path) as conn:
+        epoch = int(conn.execute("SELECT value FROM settings WHERE key='auth_epoch'").fetchone()[0])
+        conn.execute('INSERT INTO api_tokens(id,token_hash,name,scopes,created,expires,auth_epoch,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                     ('expired', 'f' * 64, 'generated', '["jobs:create"]', now - 10, now - 1, epoch, db.utcnow()))
+    queue_idle_job(settings, 'paused-expired', {'auth_token_id': 'expired', 'auth_scopes': ['jobs:create']}, state='paused')
+    queue_idle_job(settings, 'retry-later', {'retry_at': now + 3600})
+    assert idle_worker.claim_job() is None
+    paused = db.fetchone(settings.db_path, "SELECT state,completed,failed,payload FROM jobs WHERE id='paused-expired'")
+    assert paused['state'] == 'waiting_authorization' and paused['completed'] == 2 and paused['failed'] == 1
+    assert json.loads(paused['payload'])['authorization_wait']['reason'] == 'authorization_expired'
+    assert db.fetchone(settings.db_path, "SELECT state FROM jobs WHERE id='retry-later'")['state'] == 'queued'
+    with db.transaction(settings.db_path) as conn:
+        conn.execute("UPDATE jobs SET payload=? WHERE id='retry-later'", (db.encode({'retry_at': now - 1}),))
+    assert idle_worker.claim_job()['id'] == 'retry-later'
+
+
+def test_disabled_background_states_do_not_materialize_saved_inputs(settings, idle_worker):
+    for key in ('folder_preparation', 'metadata_preparation'):
+        db.set_setting(settings.db_path, key, db.encode({'state': 'review', 'items': ['x' * 1048576]}))
+    db.set_setting(settings.db_path, 'schedule', '{"enabled":false}')
+    idle_worker.idle_rows('SELECT 1')
+
+    def authorize(action, table, column, *_):
+        if action == sqlite3.SQLITE_READ and ((table == 'settings' and column == 'value') or column == 'payload'):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    idle_worker.idle_probe.set_authorizer(authorize)
+    assert idle_worker.scheduling_due() is False
+    assert idle_worker.cleanup_due() is False
+
+
+@pytest.mark.parametrize('key,active,inactive', [
+    ('schedule', {'enabled': True}, {'enabled': False}),
+    ('folder_preparation', {'state': 'active'}, {'state': 'complete'}),
+    ('metadata_preparation', {'state': 'active'}, {'state': 'review'}),
+])
+def test_background_projection_follows_legacy_commit_rename_and_rollback(settings, idle_worker, key, active, inactive):
+    # A schema2 writer needs only the pre-existing barrier function. No new
+    # process-local callback or worker restart is needed to invalidate idle.
+    legacy = sqlite3.connect(settings.db_path)
+    legacy.create_function('phonoteka_schema_version', 0, lambda: 2)
+    try:
+        legacy.execute('INSERT INTO settings VALUES(?,?)', (key, db.encode(active)))
+        legacy.commit()
+        assert idle_worker.scheduling_due()
+        legacy.execute('UPDATE settings SET value=? WHERE key=?', (db.encode(inactive), key))
+        legacy.rollback()
+        assert idle_worker.scheduling_due()
+        legacy.execute('UPDATE settings SET value=? WHERE key=?', (db.encode(inactive), key))
+        legacy.commit()
+        assert not idle_worker.scheduling_due()
+        legacy.execute("UPDATE settings SET key='unrelated-idle-test',value=? WHERE key=?", (db.encode(active), key))
+        legacy.commit()
+        assert not idle_worker.scheduling_due()
+        legacy.execute("UPDATE settings SET key=? WHERE key='unrelated-idle-test'", (key,))
+        legacy.commit()
+        assert idle_worker.scheduling_due()
+        legacy.execute('DELETE FROM settings WHERE key=?', (key,))
+        legacy.commit()
+        assert not idle_worker.scheduling_due()
+    finally:
+        legacy.close()
+
+
+@pytest.mark.parametrize('value', ['not-json', '[]', 'null', '"invalid"'])
+def test_malformed_saved_background_state_is_not_silently_parked(settings, idle_worker, value):
+    db.set_setting(settings.db_path, 'folder_preparation', value)
+    assert idle_worker.scheduling_due()
+
+
+def test_background_projection_backfills_and_keeps_schema_barrier(settings, idle_worker):
+    db.set_setting(settings.db_path, 'folder_preparation', '{"state":"active"}')
+    with db.transaction(settings.db_path) as conn:
+        conn.execute('DELETE FROM worker_background_status')
+    db.initialize(settings.db_path, settings=settings)
+    assert idle_worker.scheduling_due()
+    with db.transaction(settings.db_path) as conn:
+        conn.create_function('phonoteka_schema_version', 0, lambda: 1)
+        with pytest.raises(sqlite3.IntegrityError, match='schema_write_guard'):
+            conn.execute('DELETE FROM worker_background_status')
+
+
+def test_due_attempts_and_policy_cleanup_wake_from_parked_idle(settings, idle_worker):
+    from phonoteka import provider_attempts
+    now = time.time()
+    provider_attempts.recover_stale(settings, now=now)
+    assert not idle_worker.attempts_due()
+    assert not idle_worker.cleanup_due()
+    with db.transaction(settings.db_path) as conn:
+        conn.execute('INSERT INTO settings VALUES(?,?)', ('provider_attempt:generated', db.encode({
+            'state': 'reserved', 'reserved_at': now - 181, 'budget_spent': True})))
+        conn.execute("INSERT INTO policy_cleanup VALUES('settings','generated',?)", (now + 3600,))
+    assert idle_worker.attempts_due() and not idle_worker.cleanup_due()
+    provider_attempts.recover_stale(settings, now=now)
+    saved = json.loads(db.setting(settings.db_path, 'provider_attempt:generated'))
+    assert saved['state'] == 'unknown_outcome' and saved['budget_spent'] is True
+    assert not idle_worker.attempts_due()
+    with db.transaction(settings.db_path) as conn:
+        conn.execute("UPDATE policy_cleanup SET due=? WHERE identity='generated'", (now - 1,))
+    assert idle_worker.cleanup_due()
+
+
+def test_unexpired_cache_still_requests_original_policy_cleanup(settings, idle_worker):
+    with db.transaction(settings.db_path) as conn:
+        conn.execute('INSERT INTO provider_cache VALUES(?,?,?,?)', ('cache', 'musicbrainz', '{}', time.time() + 3600))
+    # A future TTL cannot hide content whose provider policy has just changed.
+    assert idle_worker.cleanup_due()
+
+
+def test_idle_heartbeat_reduces_writes_but_preserves_phase_and_stop_updates(settings, idle_worker, monkeypatch):
+    from phonoteka import worker as module
+    from types import SimpleNamespace
+    clock = [100.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    original = db.set_setting
+    writes = []
+
+    def observed(path, key, value):
+        result = original(path, key, value)
+        if key == 'worker_heartbeat':
+            writes.append(json.loads(value))
+        return result
+
+    monkeypatch.setattr(db, 'set_setting', observed)
+    idle_worker.state = 'idle'
+    idle_worker.heartbeat()
+    clock[0] = 103
+    idle_worker.heartbeat()
+    assert len(writes) == 1
+    clock[0] = 109
+    idle_worker.heartbeat()
+    assert len(writes) == 2
+    idle_worker.state = 'scan'
+    idle_worker.heartbeat()
+    assert len(writes) == 3 and writes[-1]['state'] == 'scan'
+    idle_worker.state = 'idle'
+    idle_worker.heartbeat()
+    idle_worker.inference_task = SimpleNamespace(done=lambda: False)
+    clock[0] = 110
+    idle_worker.heartbeat()
+    assert len(writes) == 5, 'an active second lane must keep the original heartbeat cadence'
+    idle_worker.state = 'stopped'
+    idle_worker.heartbeat()
+    assert len(writes) == 6 and writes[-1]['state'] == 'stopped'
+    assert writes[-1]['instance_id'] == settings.instance_id

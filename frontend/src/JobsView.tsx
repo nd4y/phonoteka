@@ -605,20 +605,28 @@ export function JobsView({ jobs, refresh, onCancel, onOpenTrack }: Props) {
                     <div className="job-activity-heading">
                       <h4>Текущие действия</h4>
                       <span className={`job-connection connection-${connection}`} role="status">
-                        {connection === "live" ? (
+                        {connection === "idle" ? (
+                          <CheckCheck size={14} />
+                        ) : connection === "paused" ? (
+                          <Pause size={14} />
+                        ) : connection === "live" ? (
                           <Wifi size={14} />
                         ) : connection === "offline" ? (
                           <WifiOff size={14} />
                         ) : (
                           <LoaderCircle className="spin" size={14} />
                         )}
-                        {connection === "live"
-                          ? "В реальном времени"
-                          : connection === "offline"
-                            ? "Нет сети"
-                            : connection === "connecting"
-                              ? "Подключение"
-                              : "Переподключение"}
+                        {connection === "idle"
+                          ? "Снимок состояния"
+                          : connection === "paused"
+                            ? "Обновление приостановлено"
+                            : connection === "live"
+                              ? "В реальном времени"
+                              : connection === "offline"
+                                ? "Нет сети"
+                                : connection === "connecting"
+                                  ? "Подключение"
+                                  : "Переподключение"}
                       </span>
                     </div>
                     {error && <ErrorNotice message={error} />}

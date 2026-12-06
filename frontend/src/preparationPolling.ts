@@ -10,35 +10,44 @@ export function startPreparationPolling(
   let controller: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout>;
   async function poll() {
-    if (disposed || pending) return;
-    if (visibility.hidden) {
-      timer = setTimeout(() => void poll(), 5000);
-      return;
-    }
+    if (disposed || pending || visibility.hidden) return;
     pending = true;
-    controller = new AbortController();
-    let delay = active ? 5000 : 30000;
+    const current = new AbortController();
+    controller = current;
+    let delay = 5000;
     try {
-      await refresh(controller.signal);
+      await refresh(current.signal);
     } catch {
-      delay = active ? 10000 : 30000;
+      delay = 10000;
     } finally {
-      pending = false;
-      if (!disposed) timer = setTimeout(() => void poll(), delay);
+      if (controller === current) {
+        pending = false;
+        controller = null;
+        if (!disposed && !visibility.hidden && active) timer = setTimeout(() => void poll(), delay);
+      }
     }
   }
   function wake() {
+    clearTimeout(timer);
     if (!visibility.hidden) {
-      clearTimeout(timer);
       void poll();
+    } else {
+      controller?.abort();
+      controller = null;
+      pending = false;
     }
   }
+  const focus = () => {
+    if (!visibility.hidden) wake();
+  };
   visibility.addEventListener("visibilitychange", wake);
+  if (typeof window !== "undefined") window.addEventListener("focus", focus);
   void poll();
   return () => {
     disposed = true;
     clearTimeout(timer);
     controller?.abort();
     visibility.removeEventListener("visibilitychange", wake);
+    if (typeof window !== "undefined") window.removeEventListener("focus", focus);
   };
 }

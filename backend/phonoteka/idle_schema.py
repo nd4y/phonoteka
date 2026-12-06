@@ -34,6 +34,17 @@ def _track_values(prefix):
                      f"COALESCE({value('cue_album_image')},0)", f'json_valid({raw})'))
 
 
+def _background_active(key, raw):
+    # Malformed state must reach the original scheduler and fail visibly,
+    # rather than being hidden by an idle optimization.
+    enabled = f"json_type({raw},'$.enabled')"
+    return f'''CASE WHEN json_valid({raw}) THEN
+        CASE WHEN json_type({raw})!='object' THEN 1
+             WHEN {key}='schedule' THEN CASE WHEN {enabled} IS NULL OR {enabled} IN ('false','null') THEN 0 ELSE 1 END
+             ELSE COALESCE(json_extract({raw},'$.state')='active',0) END
+        ELSE 1 END'''
+
+
 def install(conn):
     """Called only inside initialize's atomic v2 extension/write-barrier transaction."""
     conn.execute('CREATE TABLE IF NOT EXISTS job_status (job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, public_payload TEXT NOT NULL)')
@@ -64,6 +75,23 @@ def install(conn):
     ):
         conn.execute(f'''CREATE TRIGGER IF NOT EXISTS attempt_sweep_settings_{name} AFTER {event} ON settings
             WHEN {condition} BEGIN UPDATE attempt_sweep_schedule SET due=0 WHERE singleton=1; END''')
+    # Only three fixed current-state keys are projected, not historical runs or
+    # their frozen input lists. Old schema2 writers invalidate this atomically.
+    conn.execute('CREATE TABLE IF NOT EXISTS worker_background_status (key TEXT PRIMARY KEY, active INTEGER NOT NULL)')
+    keys = "('schedule','folder_preparation','metadata_preparation')"
+    active = _background_active('NEW.key', 'NEW.value')
+    conn.execute(f'''CREATE TRIGGER IF NOT EXISTS worker_background_insert AFTER INSERT ON settings
+        WHEN NEW.key IN {keys} BEGIN
+        INSERT INTO worker_background_status VALUES(NEW.key,{active})
+        ON CONFLICT(key) DO UPDATE SET active=excluded.active; END''')
+    conn.execute(f'''CREATE TRIGGER IF NOT EXISTS worker_background_update AFTER UPDATE OF key,value ON settings
+        WHEN (OLD.key IN {keys} OR NEW.key IN {keys}) AND (OLD.key IS NOT NEW.key OR OLD.value IS NOT NEW.value) BEGIN
+        DELETE FROM worker_background_status WHERE key=OLD.key;
+        INSERT INTO worker_background_status SELECT NEW.key,{active} WHERE NEW.key IN {keys}; END''')
+    conn.execute(f'''CREATE TRIGGER IF NOT EXISTS worker_background_delete AFTER DELETE ON settings
+        WHEN OLD.key IN {keys} BEGIN DELETE FROM worker_background_status WHERE key=OLD.key; END''')
+    conn.execute('INSERT INTO worker_background_status SELECT key,' + _background_active('key', 'value') +
+                 f' FROM settings WHERE key IN {keys} AND NOT EXISTS (SELECT 1 FROM worker_background_status s WHERE s.key=settings.key)')
     # Scalar columns after payload can still traverse its SQLite overflow pages.
     # Keep the complete list-page projection in a small covering index instead.
     conn.execute('CREATE INDEX IF NOT EXISTS jobs_status_cover ON jobs(id,kind,state,stage,total,completed,failed,cancel_requested,created_at,updated_at,error)')
