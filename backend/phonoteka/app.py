@@ -242,13 +242,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await asyncio.to_thread(security.bootstrap, settings)
         await asyncio.to_thread(webhooks.configure,settings)
         stop=asyncio.Event()
-        notifier=asyncio.create_task(webhooks.Sender(settings).run(stop))
+        notifier=asyncio.create_task(webhooks.Sender(settings).run(stop)) if settings.webhook_enabled else None
         log('service_ready')
         try:yield
         finally:
-            stop.set()
-            try:await asyncio.wait_for(notifier,timeout=12)
-            except asyncio.TimeoutError:notifier.cancel()
+            if notifier is not None:
+                stop.set()
+                try:await asyncio.wait_for(notifier,timeout=12)
+                except asyncio.TimeoutError:notifier.cancel()
             log('service_stopping')
 
     app = FastAPI(title="Фонотека API", version=__version__, lifespan=lifespan,
@@ -683,6 +684,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         total = db.fetchone(settings.db_path, "SELECT COUNT(*) AS n FROM jobs" + where, params)["n"]
         activity = job_activity.summaries(settings, rows)
         return {"items": [public_job(settings, row, activity=activity[row['id']]) for row in rows], "total": total, "page": page, "page_size": page_size}
+
+    @app.get("/api/jobs/publication-revision")
+    def publication_revision(request: Request):
+        """Cheap catalogue change check for a settled-publication consumer."""
+        import hashlib
+
+        security.require_session(request, settings)
+        states = ('succeeded', 'completed_with_errors', 'cancelled_partial', 'cancelled', 'failed', 'conflict')
+        markers = ','.join('?' for _ in states)
+        with db.connect(settings.db_path) as conn:
+            rows = conn.execute(
+                "SELECT id,kind,state,updated_at,completed,failed,total FROM jobs INDEXED BY jobs_status_cover "
+                "WHERE kind IN ('publish','rollback_ready') AND state IN (" + markers + ") ORDER BY id",
+                states,
+            )
+            revision = hashlib.sha256()
+            for row in rows:
+                revision.update(db.encode(list(row)).encode('utf-8') + b'\n')
+        return {'revision': revision.hexdigest()}
 
     @app.get("/api/jobs/{job_id}")
     def get_job(request: Request, job_id: str):

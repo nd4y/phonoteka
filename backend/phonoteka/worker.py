@@ -32,6 +32,7 @@ LOG = logging.getLogger("phonoteka.worker")
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".ape", ".wv", ".wma", ".webm", ".cue", ".m4b", ".oga", ".aif", ".mp4", ".mka", ".mkv", ".dsf", ".dff", ".ac3", ".wave", ".bin"}
 EXCLUDED_DIRS = work_folders.EXCLUDED
 DB_BUSY_RETRY_SECONDS = .5
+IDLE_HEARTBEAT_SECONDS = 9
 
 
 @contextmanager
@@ -136,6 +137,11 @@ class Worker:
         self.item_started = {}
         self.activity_generation = str(uuid.uuid4())
         self.authorization_cursor = ''
+        self.idle_probe_lock = threading.Lock()
+        self.idle_probe = None
+        self.heartbeat_lock = threading.Lock()
+        self.heartbeat_state = None
+        self.heartbeat_at = None
         # Keep a group's file rename and subsequent catalog/history commit in
         # one lane. Other workers cannot observe our own half-persisted SHA.
         # Storage/scheduler guards already restrict this domain to one Worker.
@@ -147,9 +153,54 @@ class Worker:
         return await loop.run_in_executor(self.pool, lambda: copied.run(fn, *args, **kwargs))
 
     def heartbeat(self):
-        db.set_setting(self.settings.db_path, "worker_heartbeat", db.encode({"at": time.time(), "last_seen": db.utcnow(), "state": self.state,
-                        "instance_id": self.settings.instance_id, "activity_generation": self.activity_generation, "read_only": not self.settings.writable,
-                        "file_workers": self.settings.file_workers, "io_threads": self.settings.io_threads}))
+        with self.heartbeat_lock:
+            now = time.monotonic()
+            if (self.state == self.heartbeat_state == 'idle' and self.heartbeat_at is not None
+                    and not any(task and not task.done() for task in (self.normal_task, self.inference_task))
+                    and now - self.heartbeat_at < IDLE_HEARTBEAT_SECONDS):
+                return
+            state = self.state
+            db.set_setting(self.settings.db_path, "worker_heartbeat", db.encode({"at": time.time(), "last_seen": db.utcnow(), "state": state,
+                            "instance_id": self.settings.instance_id, "activity_generation": self.activity_generation, "read_only": not self.settings.writable,
+                            "file_workers": self.settings.file_workers, "io_threads": self.settings.io_threads}))
+            self.heartbeat_state, self.heartbeat_at = state, now
+
+    def idle_rows(self, sql, params=()):
+        # to_thread may use a different thread on each poll. Serialize this
+        # read-only connection and finish every statement, never pinning a WAL
+        # read snapshot while the worker sleeps or another thread commits.
+        with self.idle_probe_lock:
+            if self.idle_probe is None:
+                connection = sqlite3.connect(self.settings.db_path.resolve().as_uri() + '?mode=ro',
+                                             uri=True, timeout=15, check_same_thread=False)
+                try:
+                    connection.execute('PRAGMA query_only=ON').close()
+                except BaseException:
+                    connection.close()
+                    raise
+                self.idle_probe = connection
+            cursor = self.idle_probe.execute(sql, params)
+            try:
+                return cursor.fetchall()
+            finally:
+                cursor.close()
+
+    def close_idle_probe(self):
+        with self.idle_probe_lock:
+            if self.idle_probe is not None:
+                self.idle_probe.close()
+                self.idle_probe = None
+
+    def cleanup_due(self):
+        return bool(self.idle_rows('SELECT 1 FROM policy_cleanup WHERE due<=? LIMIT 1', (time.time(),))
+                    or self.idle_rows('SELECT 1 FROM provider_cache_status LIMIT 1'))
+
+    def attempts_due(self):
+        rows = self.idle_rows('SELECT due FROM attempt_sweep_schedule WHERE singleton=1')
+        return not rows or (rows[0][0] is not None and rows[0][0] <= time.time())
+
+    def scheduling_due(self):
+        return bool(self.idle_rows('SELECT 1 FROM worker_background_status WHERE active=1 LIMIT 1'))
 
     async def heartbeats(self):
         while not self.stopping:
@@ -164,6 +215,13 @@ class Worker:
             await asyncio.sleep(delay)
 
     def claim_job(self):
+        if self.stopping:return None
+        # A covering state-index lookup must precede the writer transaction and
+        # its authorization/payload scans. A newly committed job is visible at
+        # the next unchanged 0.5s poll; paused and future-retry jobs still take
+        # the original atomic authorization/claim path.
+        if not self.idle_rows("SELECT 1 FROM jobs WHERE state IN ('queued','paused') LIMIT 1"):
+            return None
         if self.stopping:return None
         with db.transaction(self.settings.db_path) as conn:
             # Rotate a bounded projection through queued/paused jobs, including
@@ -1499,12 +1557,15 @@ class Worker:
                         heartbeat_task.result()
                     try:
                         if time.monotonic()>=next_cleanup:
-                            cleaned = await self.io(provider_policy.cleanup_batch,self.settings)
+                            cleaned = (await self.io(provider_policy.cleanup_batch,self.settings)
+                                       if await asyncio.to_thread(self.cleanup_due) else {'pending':False})
                             next_cleanup=time.monotonic()+(.5 if cleaned['pending'] else 30)
                         if time.monotonic()>=next_schedule:
                             from . import provider_attempts
-                            await self.io(provider_attempts.recover_stale,self.settings)
-                            await self.io(scheduling.tick,self.settings)
+                            if await asyncio.to_thread(self.attempts_due):
+                                await self.io(provider_attempts.recover_stale,self.settings)
+                            if await asyncio.to_thread(self.scheduling_due):
+                                await self.io(scheduling.tick,self.settings)
                             next_schedule=time.monotonic()+30
                         # SQLite's busy_timeout can wait 15s. Keep this wait off
                         # both the event loop and the bounded media I/O pool.
@@ -1550,6 +1611,7 @@ class Worker:
                 # drain synchronously while both scheduler/storage guards remain
                 # held, with no await/cancellation point before completion.
                 self.pool.shutdown(wait=True, cancel_futures=True)
+                self.close_idle_probe()
                 if self.providers is not None:
                     await self.providers.close()
                 try:

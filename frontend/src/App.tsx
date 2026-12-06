@@ -90,7 +90,7 @@ import PublicationPanel from "./PublicationPanel";
 import { SidecarPublicationPanel } from "./SidecarPublicationPanel";
 import { WebhooksPanel } from "./WebhooksPanel";
 import RetentionPanel from "./RetentionPanel";
-import { jobNames } from "./jobs";
+import { jobNames, needsLiveJobUpdates } from "./jobs";
 import { changedTags, editorBaseline, editorDraftChanged, lyricsDraftChanged } from "./edits";
 import { formatTime, parseLyrics, parseTime, serializeLyrics, validateLyrics } from "./lyrics";
 import type { LyricLine } from "./lyrics";
@@ -761,7 +761,8 @@ export default function App() {
   const detailSequence = useRef(0);
   const statusSequence = useRef({ issued: 0, committed: 0 });
   const statusBusy = useRef(false);
-  statusBusy.current = jobs.some((job) => activeStates.includes(job.state));
+  statusBusy.current = jobs.some(needsLiveJobUpdates);
+  const statusPolling = useRef<ReturnType<typeof startStatusPolling> | null>(null);
   const refreshSession = useCallback(async () => {
     try {
       const value = await api<Session>("/auth/session");
@@ -930,34 +931,47 @@ export default function App() {
       if (catalogRead.current === controller) catalogRead.current = null;
     }
   }, [session?.authenticated, trackRequest]);
-  const loadStatus = useCallback(async () => {
-    if (!session?.authenticated) return;
-    await loadOrderedResult(
-      statusSequence.current,
-      () =>
-        Promise.allSettled([
-          api<Summary>("/summary"),
-          api<{ items: Job[] }>("/jobs?active_first=true&recoverable_first=true"),
-        ]),
-      (results) => {
-        if (results[0].status === "fulfilled") setSummary(results[0].value);
-        if (results[1].status === "fulfilled") setJobs(results[1].value.items);
-        const failures = results.flatMap((result) =>
-          result.status === "rejected" ? [messageFor(result.reason)] : [],
-        );
-        setStatusError([...new Set(failures)].join(" "));
-      },
-      (err) => setStatusError(messageFor(err)),
-    );
-  }, [session?.authenticated]);
+  const loadStatus = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!session?.authenticated) return;
+      await loadOrderedResult(
+        statusSequence.current,
+        () =>
+          Promise.allSettled([
+            api<Summary>("/summary", { signal }),
+            api<{ items: Job[] }>("/jobs?active_first=true&recoverable_first=true", { signal }),
+          ]),
+        (results) => {
+          if (signal?.aborted || !authenticated.current) return;
+          if (results[0].status === "fulfilled") setSummary(results[0].value);
+          if (results[1].status === "fulfilled") {
+            statusBusy.current = results[1].value.items.some(needsLiveJobUpdates);
+            setJobs(results[1].value.items);
+          }
+          const failures = results.flatMap((result) =>
+            result.status === "rejected" ? [messageFor(result.reason)] : [],
+          );
+          setStatusError([...new Set(failures)].join(" "));
+        },
+        (err) => {
+          if (!signal?.aborted && authenticated.current) setStatusError(messageFor(err));
+        },
+      );
+    },
+    [session?.authenticated],
+  );
   useEffect(() => {
     if (!session?.authenticated) return;
-    return startStatusPolling(
-      loadStatus,
-      () => !document.hidden,
-      () => (statusBusy.current ? 4000 : 30000),
-    );
+    const polling = startStatusPolling(loadStatus, () => statusBusy.current);
+    statusPolling.current = polling;
+    return () => {
+      polling.stop();
+      if (statusPolling.current === polling) statusPolling.current = null;
+    };
   }, [loadStatus, session?.authenticated]);
+  useEffect(() => {
+    statusPolling.current?.update();
+  }, [jobs]);
   const completedJobs = jobs
     .filter((job) => !activeStates.includes(job.state))
     .map((job) => `${job.id}:${job.state}`)

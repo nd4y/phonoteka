@@ -31,10 +31,10 @@ class Stream extends EventTarget {
     );
   }
 }
-const snapshot = (id = "one", cursor = 1) =>
+const snapshot = (id = "one", cursor = 1, state = "running") =>
   new Response(
     JSON.stringify({
-      job: { id, state: "running" },
+      job: { id, state },
       cursor,
       events: [{ id: cursor, message: `Снимок ${id}` }],
       active_items: [],
@@ -55,6 +55,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   Stream.instances = [];
   vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal("document", Object.assign(new EventTarget(), { hidden: false }));
   vi.stubGlobal("navigator", { onLine: true });
   vi.stubGlobal("EventSource", Stream);
 });
@@ -82,7 +83,7 @@ describe("live job subscription recovery", () => {
     await vi.advanceTimersByTimeAsync(25_000);
     expect(feed.latest().connection).toBe("reconnecting");
     expect(feed.latest().error).toContain("25 секунд");
-    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(6000);
     expect(feed.latest().activity?.cursor).toBe(28);
     expect(feed.latest().error).toBe("");
     expect(Stream.instances).toHaveLength(1);
@@ -194,5 +195,117 @@ describe("live job subscription recovery", () => {
     await vi.advanceTimersByTimeAsync(6000);
     expect(expired).toHaveBeenCalledOnce();
     expect(Stream.instances).toHaveLength(1);
+  });
+});
+
+describe("job activity has no idle background work", () => {
+  function visible(value: boolean) {
+    Object.defineProperty(document, "hidden", { configurable: true, value: !value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+  it.each(["succeeded", "failed", "paused", "waiting_authorization", "deferred"])(
+    "keeps %s as one snapshot without stream or timer",
+    async (state) => {
+      const fetch = vi.fn().mockImplementation(() => Promise.resolve(snapshot("one", 10, state)));
+      vi.stubGlobal("fetch", fetch);
+      const feed = subscribe();
+      await feed.refresh();
+      expect(feed.latest().connection).toBe("idle");
+      expect(Stream.instances).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(fetch).toHaveBeenCalledOnce();
+      await feed.refresh();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+  it("closes a live stream after the terminal snapshot and cannot reconnect it", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot())
+      .mockResolvedValueOnce(snapshot("one", 2, "succeeded"));
+    vi.stubGlobal("fetch", fetch);
+    const feed = subscribe();
+    await feed.refresh();
+    const stream = Stream.instances[0];
+    stream.opened();
+    stream.message(2);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(feed.latest().connection).toBe("idle");
+    expect(stream.readyState).toBe(Stream.CLOSED);
+    expect(vi.getTimerCount()).toBe(0);
+    stream.failed();
+    stream.message(3);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(Stream.instances).toHaveLength(1);
+    expect(feed.latest().events.map((event) => event.id)).not.toContain(3);
+  });
+  it("has no request when mounted hidden, then wakes once and sleeps again", async () => {
+    visible(false);
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(snapshot()));
+    vi.stubGlobal("fetch", fetch);
+    const feed = subscribe();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    visible(true);
+    window.dispatchEvent(new Event("focus"));
+    await feed.refresh();
+    expect(fetch).toHaveBeenCalledOnce();
+    const stream = Stream.instances[0];
+    visible(false);
+    expect(stream.readyState).toBe(Stream.CLOSED);
+    expect(feed.latest().connection).toBe("paused");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(fetch).toHaveBeenCalledOnce();
+    visible(true);
+    await feed.refresh();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(Stream.instances).toHaveLength(2);
+  });
+  it("aborts an in-flight hidden snapshot and ignores its late result after wake", async () => {
+    let finishOld!: (value: Response) => void;
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            finishOld = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(snapshot("one", 20));
+    vi.stubGlobal("fetch", fetch);
+    const feed = subscribe();
+    const old = feed.refresh();
+    visible(false);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    visible(true);
+    await feed.refresh();
+    finishOld(snapshot("one", 1));
+    await old;
+    expect(feed.latest().activity?.cursor).toBe(20);
+    expect(Stream.instances).toHaveLength(1);
+  });
+  it("stops network work offline and reconnects only after visible recovery", async () => {
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(snapshot()));
+    vi.stubGlobal("fetch", fetch);
+    const feed = subscribe();
+    await feed.refresh();
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+    window.dispatchEvent(new Event("offline"));
+    expect(Stream.instances[0].readyState).toBe(Stream.CLOSED);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetch).toHaveBeenCalledOnce();
+    visible(false);
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+    window.dispatchEvent(new Event("online"));
+    expect(fetch).toHaveBeenCalledOnce();
+    visible(true);
+    await feed.refresh();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });

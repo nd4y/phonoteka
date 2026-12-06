@@ -397,6 +397,10 @@ def test_runtime_writer_lock_preserves_queue_then_executes_once(settings, monkey
     with TestClient(create_app(settings), base_url=settings.app_url) as client:
         headers = authenticated(client, settings)
         queued = job(client, headers, 'scan')
+        if phase == 'schedule':
+            response = client.put('/api/schedule', headers=headers,
+                                  json={'enabled': True, 'interval_minutes': 60, 'steps': ['scan']})
+            assert response.status_code == 200, response.text
 
         async def exercise():
             worker = Worker(settings)

@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bell, ChevronLeft, ChevronRight, Pause, Play, RefreshCw } from "lucide-react";
 import { api, messageFor } from "./api";
+import { startStatusPolling } from "./statusPolling";
+import { needsWebhookUpdates } from "./webhookPolling";
 
 type Delivery = {
   id: string;
@@ -37,29 +39,40 @@ export function WebhooksPanel() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
+  const latest = useRef<Status | null>(null);
+  const observer = useRef<ReturnType<typeof startStatusPolling> | null>(null);
   async function load() {
-    setData(await api<Status>(`/webhooks?page=${page}&page_size=20`));
+    const result = await api<Status>(`/webhooks?page=${page}&page_size=20`);
+    latest.current = result;
+    setData(result);
+    observer.current?.update();
   }
   useEffect(() => {
     let stopped = false;
-    async function refresh() {
+    async function refresh(signal: AbortSignal) {
       try {
-        const result = await api<Status>(`/webhooks?page=${page}&page_size=20`);
-        if (!stopped) {
+        const result = await api<Status>(`/webhooks?page=${page}&page_size=20`, { signal });
+        if (!stopped && !signal.aborted) {
+          latest.current = result;
           setData(result);
           setError("");
         }
       } catch (err) {
-        if (!stopped) setError(messageFor(err));
+        if (!stopped && !signal.aborted) setError(messageFor(err));
       }
     }
-    void refresh();
-    const timer = setInterval(() => {
-      void refresh();
-    }, 10000);
+    const polling = startStatusPolling(
+      refresh,
+      () => needsWebhookUpdates(latest.current),
+      document,
+      window,
+      10000,
+    );
+    observer.current = polling;
     return () => {
       stopped = true;
-      clearInterval(timer);
+      polling.stop();
+      if (observer.current === polling) observer.current = null;
     };
   }, [page]);
   async function control(action: string, identity = "") {

@@ -1,4 +1,9 @@
-"""Separate CPU/GPU inference process with durable idempotent jobs and one model."""
+"""Single-process RPC service with durable jobs and one inference model worker.
+
+The HTTP endpoints and queue consumer share one lifespan/event loop. The supported
+entrypoint runs one Uvicorn process; a separate queue-consumer deployment would
+require an inter-process notifier instead of this in-process wakeup.
+"""
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
@@ -146,14 +151,43 @@ MODEL_WORKER = ModelProcess(on_residency=lambda loaded: METRICS.model_loaded.set
                            on_rss=model_rss, on_start=METRICS.model_starts.inc, scratch_root=STATE)
 
 
-async def worker():
+class QueueWakeup:
+    """Bridge committed submissions from FastAPI's sync threads to the consumer."""
+    def __init__(self):
+        self.loop=asyncio.get_running_loop()
+        self.event=asyncio.Event()
+        self.closed=False
+
+    def notify(self):
+        if not self.closed:
+            self.loop.call_soon_threadsafe(self.event.set)
+
+    def close(self):
+        self.closed=True
+
+
+def claim_queued_job():
+    with connect() as conn:
+        # Cancellation cannot invalidate the selected row between SELECT and CAS
+        # and strand another queued row after an empty-looking claim.
+        conn.execute('BEGIN IMMEDIATE')
+        row=conn.execute("SELECT id,input FROM jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
+        if row and conn.execute("UPDATE jobs SET state='running',updated=? WHERE id=? AND state='queued'",(time.time(),row['id'])).rowcount!=1:
+            row=None
+    return row
+
+
+async def worker(wakeup):
     global CURRENT_EXECUTION
     while True:
-        with connect() as conn:
-            row=conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
-            if row and conn.execute("UPDATE jobs SET state='running',updated=? WHERE id=? AND state='queued'",(time.time(),row['id'])).rowcount!=1:row=None
+        # Clear BEFORE the durable claim, never after an empty query. A commit
+        # concurrent with that query either becomes visible there or leaves a
+        # pending event, so the transition into wait cannot lose a submission.
+        wakeup.event.clear()
+        row=claim_queued_job()
         if not row:
-            await asyncio.sleep(.5);continue
+            await wakeup.event.wait()
+            continue
         started=time.perf_counter()
         log('inference_started',job_id=row['id'])
         cancelled=threading.Event()
@@ -190,14 +224,18 @@ async def lifespan(app):
     with connect() as conn:
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,input TEXT NOT NULL,state TEXT NOT NULL,result TEXT,created REAL NOT NULL,updated REAL NOT NULL)')
+        conn.execute('CREATE INDEX IF NOT EXISTS jobs_state_created ON jobs(state,created)')
         conn.execute("UPDATE jobs SET state='interrupted' WHERE state='running'")
         conn.execute("UPDATE jobs SET state='cancelled' WHERE state='cancelling'")
-    task=asyncio.create_task(worker())
+    wakeup=QueueWakeup()
+    app.state.queue_wakeup=wakeup
+    task=asyncio.create_task(worker(wakeup))
     log('service_ready')
     try:
         yield
     finally:
         log('service_stopping')
+        wakeup.close()
         MODEL_WORKER.request_stop()
         task.cancel()
         try:
@@ -233,7 +271,11 @@ def submit(body:Input,request:Request):
     with connect() as conn:
         count=conn.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','running','cancelling')").fetchone()[0]
         if count>=100 and not conn.execute('SELECT id FROM jobs WHERE id=?',(key,)).fetchone(): raise HTTPException(429,'Inference queue full')
-        conn.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,'queued',NULL,?,?)",(key,json.dumps(data),time.time(),time.time()))
+        inserted=conn.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,'queued',NULL,?,?)",(key,json.dumps(data),time.time(),time.time())).rowcount
+    # connect's context commits before a wakeup. Unauthorized/failed submissions
+    # and idempotent terminal retries cannot start or poll the worker.
+    if inserted:
+        request.app.state.queue_wakeup.notify()
     return {'id':key}
 
 @app.get('/jobs/{key}')
