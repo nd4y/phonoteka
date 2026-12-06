@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 from prometheus_client.core import GaugeMetricFamily
+from . import worker_liveness
 from .telemetry import KINDS, STATES, PROVIDERS, bounded, log
 
 
@@ -99,9 +100,8 @@ class DatabaseCollector:
         for r in conn.execute('SELECT j.kind,i.state,COUNT(*) n FROM job_items i INDEXED BY job_items_status JOIN jobs j INDEXED BY jobs_status_cover ON j.id=i.job_id GROUP BY j.kind,i.state'):
             key=(bounded(r['kind'],KINDS),bounded(r['state'],item_states));item_counts[key]=item_counts.get(key,0)+r['n']
         result.append(gauge('job_items','Persisted latest item state, not a monotonic counter',[((k,s),item_counts.get((k,s),0)) for k in KINDS for s in item_states],['kind','state']))
-        heartbeat_row=conn.execute("SELECT value FROM settings WHERE key='worker_heartbeat'").fetchone()
-        heartbeat=json.loads(heartbeat_row[0]) if heartbeat_row else {}; age=max(0,now-heartbeat.get('at',0))
-        result += [gauge('worker_heartbeat_age_seconds','Worker heartbeat age',[((),age)]),gauge('worker_online','Fresh active worker heartbeat',[((),int(age<30 and heartbeat.get('state')!='stopped'))])]
+        heartbeat=worker_liveness.read(self.settings.db_path,conn); age=max(0,now-heartbeat.get('at',0))
+        result += [gauge('worker_heartbeat_age_seconds','Worker heartbeat age',[((),age)]),gauge('worker_online','Fresh active worker heartbeat',[((),int(worker_liveness.online(heartbeat,now)))])]
         for key in ('file_workers','io_threads'): result.append(gauge('worker_'+key,'Configured worker concurrency',[((),heartbeat.get(key,0))]))
         used = {r['provider']:r['n'] for r in conn.execute('SELECT provider,COUNT(*) n FROM provider_calls WHERE at>? GROUP BY provider',(now-86400,))}
         cooldown = {}; cache = {}

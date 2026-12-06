@@ -31,9 +31,14 @@ from .lyrics_document import DocumentEdit as LyricsDocumentEdit
 from .telemetry import log
 from . import webhooks,provider_attempts
 from .config import Settings
-from . import publication
+from . import publication, publication_signal, worker_liveness
 from . import retention, export_leases
 from . import album_gain_policy, api_facades, audit_status, recording_review, input_readiness, automation, catalog_sources
+
+PUBLICATION_JOB_FILTER = (
+    "kind IN ('publish','rollback_ready') AND "
+    "state IN ('succeeded','completed_with_errors','cancelled_partial','cancelled','failed','conflict')"
+)
 
 
 class LoginInput(BaseModel):
@@ -239,6 +244,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app):
         settings.validate()
         await asyncio.to_thread(db.initialize, settings.db_path, settings=settings)
+        await asyncio.to_thread(publication_signal.initialize)
         await asyncio.to_thread(security.bootstrap, settings)
         await asyncio.to_thread(webhooks.configure,settings)
         stop=asyncio.Event()
@@ -413,14 +419,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             SELECT COALESCE(json_extract(metadata,'$.format'),'unknown') AS format FROM tracks WHERE is_current=1
         ) SELECT format,COUNT(*) AS n FROM formats GROUP BY format""")}
         active = db.fetchone(settings.db_path, "SELECT COUNT(*) AS n FROM jobs WHERE state IN ('queued','running','paused','waiting_authorization','waiting','waiting_provider','deferred','interrupted')")["n"]
-        heartbeat = json.loads(db.setting(settings.db_path, "worker_heartbeat", "{}"))
+        heartbeat = worker_liveness.read(settings.db_path)
         recovery=db.setting(settings.db_path,'recovery_required','false')=='true';writable=settings.writable and not recovery
         with db.connect(settings.db_path) as conn:
             review_counts = review_queue.counts(review_queue.project(conn, settings))
         count['needs_review'] = review_counts['total']
         return {**count, "formats": formats, "active_jobs": active, "read_only": not writable,'recovery_required':recovery,
                 'review_counts': review_counts,
-                "worker": {**heartbeat, "online": time.time()-heartbeat.get("at", 0) < 30 and heartbeat.get("state") != "stopped"},
+                "worker": {**heartbeat, "online": worker_liveness.online(heartbeat)},
                 "capabilities": {"edit": True, "apply": writable, "publish": writable, "audit": True, "youtube": settings.youtube_enabled and not recovery, "metadata_search": settings.external_metadata and not recovery, "recognition": settings.external_fingerprints and not recovery, "cue_export": writable, "replaygain": not recovery, "asr": bool(settings.inference_url) and not recovery},
                 "roots": {"work": str(settings.work_root)}, "version": __version__}
 
@@ -659,11 +665,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/jobs")
     def jobs(request: Request, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200),
              active_only: bool = False, active_first: bool = False, kind: str = Query('', max_length=64),
-             recoverable_first: bool = False):
+             recoverable_first: bool = False, settled_publication: bool = False):
         security.require_session(request, settings)
         where = ' WHERE 1=1'
         params = []
         active_states = "state IN ('queued','running','pending','paused','waiting','waiting_provider','waiting_storage','waiting_authorization','deferred')"
+        if settled_publication:
+            # Keep offset pages over precisely the revision's row set. New
+            # queued jobs cannot shift the pages without changing that revision.
+            where += " AND " + PUBLICATION_JOB_FILTER
         if active_only:
             where += ' AND ' + active_states
         if kind:
@@ -688,16 +698,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/jobs/publication-revision")
     def publication_revision(request: Request):
         """Cheap catalogue change check for a settled-publication consumer."""
-        import hashlib
-
         security.require_session(request, settings)
-        states = ('succeeded', 'completed_with_errors', 'cancelled_partial', 'cancelled', 'failed', 'conflict')
-        markers = ','.join('?' for _ in states)
         with db.connect(settings.db_path) as conn:
             rows = conn.execute(
                 "SELECT id,kind,state,updated_at,completed,failed,total FROM jobs INDEXED BY jobs_status_cover "
-                "WHERE kind IN ('publish','rollback_ready') AND state IN (" + markers + ") ORDER BY id",
-                states,
+                "WHERE " + PUBLICATION_JOB_FILTER + " ORDER BY id",
             )
             revision = hashlib.sha256()
             for row in rows:
@@ -1196,8 +1201,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # The old executor may still be draining writes. A heartbeat
                 # newer than startup's worker_restarted marker is emitted only
                 # after journal reconciliation while both writer guards are held.
-                stored = conn.execute("SELECT value FROM settings WHERE key='worker_heartbeat'").fetchone()
-                heartbeat = json.loads(stored['value']) if stored else {}
+                heartbeat = worker_liveness.read(settings.db_path, conn)
                 recovery = conn.execute("SELECT value FROM settings WHERE key='recovery_required'").fetchone()
                 try:
                     interrupted_at = datetime.fromisoformat(row['updated_at']).timestamp()
@@ -1215,6 +1219,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if row["state"] in {"queued", "waiting", "paused", "waiting_authorization", "interrupted"}:
                 state = 'cancelled_partial' if row['completed'] or row['failed'] else 'cancelled'
                 conn.execute("UPDATE jobs SET state=?,stage=?,cancel_requested=1,error='cancelled',updated_at=? WHERE id=?", (state,state,db.utcnow(),job_id))
+                publication_signal.mark(conn, row["kind"], state)
             elif row["state"] == "running":
                 conn.execute("UPDATE jobs SET cancel_requested=1,updated_at=? WHERE id=?", (db.utcnow(),job_id))
             db.event(conn, "job_cancel_requested", {"job_id": job_id})

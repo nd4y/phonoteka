@@ -2,7 +2,11 @@
 
 The optional `python -m phonoteka.music_sync` process delivers only settled, accepted Ready publications whose receipts match committed history. It needs separately prepared configuration and a delivery ledger; starting the application does not enable it. Existing paths remain stable. Conflicting external edits are retained for review. Atomic replacement preserves the displaced revision and access metadata, including Drive index hard links. The process does not approve proposals or lyrics.
 
-The delivery image runs the packaged module. Keep the existing configuration and ledger mounts when updating it. On its first successful check, the process records the publication revision after reading the settled jobs. An unchanged revision skips pagination, while queued files still go through the publication check before writing to Music.
+The delivery image runs the packaged module. Keep the existing configuration and ledger mounts when updating it. Mount the app and worker's shared tmpfs read-only into the delivery service and point `PHONOTEKA_RUNTIME_DIR` to that mount. The app and worker use it for publication wakeups and worker liveness. Set `PHONOTEKA_RUNTIME_VOLUME` to a distinct name for each separate installation.
+
+Delivery subscribes before reconciling the settled publication ledger once. It then waits for a new Ready publication or rollback. Restarting reconciles publications missed while delivery was stopped. Each file still goes through the approved publication and revision checks before writing to Music.
+
+On Synology, `python -m phonoteka.drive_notify --watch` can reuse the existing delivery ledger and Drive receipt directory. Mount Music at its exact NAS path. Watch mode reacts to delivery ledger writes and waits out the notification delay for new files. During migration, disable the old schedule after verifying the watcher and keep its configuration for rollback.
 
 ## Directory identity
 

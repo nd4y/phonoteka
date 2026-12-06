@@ -22,6 +22,7 @@ import uuid
 from contextvars import copy_context
 
 from . import work_folders, db, media, cue, cue_export, inference_client, intake, recognition, loudness, scheduling, exports, youtube, field_policy, provider_policy, provider_attempts, input_readiness, automation, recording_review, processing_activity, scan_inventory
+from . import publication_signal, worker_liveness
 from .providers import Providers, ProviderError
 from .enrichment_gaps import can_search_album, matches_music_gap
 from .config import Settings
@@ -160,9 +161,9 @@ class Worker:
                     and now - self.heartbeat_at < IDLE_HEARTBEAT_SECONDS):
                 return
             state = self.state
-            db.set_setting(self.settings.db_path, "worker_heartbeat", db.encode({"at": time.time(), "last_seen": db.utcnow(), "state": state,
+            worker_liveness.write(self.settings.db_path, {"at": time.time(), "last_seen": db.utcnow(), "state": state,
                             "instance_id": self.settings.instance_id, "activity_generation": self.activity_generation, "read_only": not self.settings.writable,
-                            "file_workers": self.settings.file_workers, "io_threads": self.settings.io_threads}))
+                            "file_workers": self.settings.file_workers, "io_threads": self.settings.io_threads})
             self.heartbeat_state, self.heartbeat_at = state, now
 
     def idle_rows(self, sql, params=()):
@@ -377,6 +378,8 @@ class Worker:
                     state='completed_with_errors' if row['failed'] else 'succeeded'
             conn.execute("UPDATE jobs SET state=?,stage=?,error=?,updated_at=? WHERE id=?", (state,state,error,db.utcnow(),job_id))
             db.event(conn, "job_finished", {"job_id": job_id, "state": state})
+            if row is not None:
+                publication_signal.mark(conn, row["kind"], state)
         log('job_finished',logging.ERROR if state in {'failed','interrupted'} else logging.INFO,job_id=job_id,state=state)
 
     async def bounded_items(self, items, fn, *, should_stop=None):
@@ -1544,6 +1547,7 @@ class Worker:
             # Keep WAL/SHM alive between short polls without holding a read
             # transaction. Close/checkpoint before releasing the storage guards.
             stack.enter_context(db.connect(self.settings.db_path))
+            publication_signal.initialize()
             await self.io(self.recover_jobs)
             self.state = "idle"
             await asyncio.to_thread(self.heartbeat)
@@ -1625,13 +1629,12 @@ def main():
     parser.add_argument("--once", action="store_true", help="Drain queued jobs, then stop")
     parser.add_argument("--health", action="store_true", help="Check worker heartbeat")
     args = parser.parse_args()
+    if args.health:
+        return worker_liveness.health()
     configure_logging('worker')
     from . import tracing
     tracing.configure('worker')
     settings = Settings.from_env()
-    if args.health:
-        heartbeat = json.loads(db.setting(settings.db_path, "worker_heartbeat", "{}"))
-        return 0 if time.time()-heartbeat.get("at", 0) < 30 and heartbeat.get("state") != "stopped" else 1
     worker = Worker(settings)
     server = worker_server(worker.metrics,settings.metrics_token_file,9000) if settings.metrics_token_file else None
     log('worker_starting',count=settings.file_workers)

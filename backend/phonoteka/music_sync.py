@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass
 import fcntl
@@ -20,6 +20,7 @@ from uuid import uuid4
 import httpx
 
 from phonoteka import catalog_layout, media, provider_policy, providers, publication_paths
+from phonoteka.publication_signal import PublicationWatch, runtime_directory
 
 
 STAGING = ".phonoteka-sync"
@@ -28,6 +29,13 @@ TERMINAL = SETTLED | {"cancelled", "failed", "conflict"}
 HEX = re.compile(r"[0-9a-f]{64}")
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ROOT_IDENTITY = "statvfs-fsid-inode-v1"
+EVENT_ONLY_REASONS = {
+    "invalid_track_id", "music_path_case_conflict", "no_confirmed_audio",
+    "not_a_regular_file", "publication_not_committed", "publication_review_required",
+    "rollback_not_confirmed", "rollback_provider_rights_require_review",
+}
+RETRY_INITIAL = 1
+RETRY_MAX = 60
 
 
 class Deferred(Exception):
@@ -207,10 +215,11 @@ class Catalogue:
             return False
         seen = set(state["seen_jobs"])
         incoming = []
+        filters = {"settled_publication": "true"} if revision else {}
         for kind in ("publish", "rollback_ready"):
             page = 1
             while True:
-                result = self.get("/api/jobs", kind=kind, page=page, page_size=50)
+                result = self.get("/api/jobs", kind=kind, page=page, page_size=50, **filters)
                 items = result["items"]
                 for item in items:
                     if item["id"] not in seen and item["state"] in TERMINAL:
@@ -520,6 +529,100 @@ def reason(exc):
     return type(exc).__name__
 
 
+def delivery_healthy(state_dir: Path) -> bool:
+    """Watching can stay unchanged indefinitely while the writer lock is held."""
+    try:
+        if read_json(state_dir / "status.json")["state"] != "watching":
+            return False
+        fd = os.open(state_dir / "writer.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        finally:
+            os.close(fd)
+    except (OSError, media.MediaError, ValueError, KeyError):
+        return False
+    return False
+
+
+def run_delivery(config, state_dir, client, *, once=False, stop=None):
+    """Subscribe before reconciling, then wait on publication or pending work."""
+    directory = runtime_directory()
+    if directory is None and not once:
+        raise Deferred("publication_runtime_required")
+    watch = None
+    if stop is None:
+        stop = threading.Event()
+
+        def shutdown(*_):
+            stop.set()
+            if watch is not None:
+                watch.interrupt()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, shutdown)
+
+    status_path = state_dir / "status.json"
+    last = None
+
+    def report(status):
+        nonlocal last
+        summary = json.dumps({k: v for k, v in status.items() if k != "observed_at"}, sort_keys=True)
+        if once or summary != last:
+            media._journal(status_path, status)
+        if summary != last:
+            print(json.dumps({"event": "music_sync_status", **json.loads(summary)}), flush=True)
+            last = summary
+
+    delivery = None
+    delay = RETRY_INITIAL
+    while not stop.is_set():
+        try:
+            with nullcontext() if once else PublicationWatch(directory) as watch:
+                while not stop.is_set():
+                    if watch is not None:
+                        watch.barrier()
+                    progressed = False
+                    try:
+                        if delivery is None:
+                            delivery = Delivery(config, state_dir, client)
+                        previous_count = delivery.state["delivered_count"]
+                        status = delivery.cycle()
+                        progressed = status["delivered_count"] > previous_count
+                        retry = any(code not in EVENT_ONLY_REASONS for code in status["deferred"].values())
+                    except (Deferred, OSError, httpx.HTTPError, media.MediaError, ValueError, KeyError) as exc:
+                        delivery = None
+                        status = {"observed_at": time.time(), "state": "blocked", "reason": reason(exc)}
+                        retry = True
+                    report(status)
+                    if once:
+                        return 0 if status["state"] == "watching" else 1
+                    if progressed:
+                        delay = RETRY_INITIAL
+                        # A bounded cycle may leave another approved batch ready.
+                        if status["eligible_changes"]:
+                            continue
+                    if stop.is_set():
+                        break
+                    published = watch.wait(delay if retry else None)
+                    delay = min(delay * 2, RETRY_MAX) if retry and not published else RETRY_INITIAL
+        except OSError as exc:
+            if once:
+                raise
+            if not stop.is_set():
+                # Recover a lost watch by subscribing before the next catch-up.
+                report({"observed_at": time.time(), "state": "blocked", "reason": reason(exc)})
+                stop.wait(delay)
+                delay = min(delay * 2, RETRY_MAX)
+        finally:
+            watch = None
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("/opt/music-sync/config.json"))
@@ -527,14 +630,11 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--health", action="store_true")
     args = parser.parse_args()
-    status_path = args.state / "status.json"
     if args.health:
-        status = read_json(status_path)
-        return 0 if status["state"] == "watching" and time.time() - status["observed_at"] < 600 else 1
+        return 0 if delivery_healthy(args.state) else 1
+    if not args.once and runtime_directory() is None:
+        parser.error("PHONOTEKA_RUNTIME_DIR is required for event delivery")
     config = read_json(args.config)
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
     os.nice(12)
     media._no_links(args.state)
     lock_fd = os.open(args.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -542,28 +642,7 @@ def main():
         base_url=config["api_url"], timeout=15, trust_env=False, follow_redirects=False,
     ) as client:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        last = None
-        last_written = 0
-        delivery = None
-        while not stop.is_set():
-            try:
-                if delivery is None:
-                    delivery = Delivery(config, args.state, client)
-                status = delivery.cycle()
-            except (Deferred, OSError, httpx.HTTPError, media.MediaError, ValueError, KeyError) as exc:
-                delivery = None
-                status = {"observed_at": time.time(), "state": "blocked", "reason": reason(exc)}
-            summary = {k: v for k, v in status.items() if k != "observed_at"}
-            if args.once or summary != last or time.monotonic() - last_written >= 120:
-                media._journal(status_path, status)
-                last_written = time.monotonic()
-            if summary != last:
-                print(json.dumps({"event": "music_sync_status", **summary}), flush=True)
-                last = summary
-            if args.once:
-                return 0 if status["state"] == "watching" else 1
-            stop.wait(config.get("poll_seconds", 30))
-    return 0
+        return run_delivery(config, args.state, client, once=args.once)
 
 
 if __name__ == "__main__":

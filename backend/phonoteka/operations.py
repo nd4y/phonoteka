@@ -4,11 +4,11 @@ import shutil
 import time
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from . import __version__,db,security
+from . import __version__,db,security,worker_liveness
 
 
 def snapshot(settings):
-    heartbeat=json.loads(db.setting(settings.db_path,'worker_heartbeat','{}'))
+    heartbeat=worker_liveness.read(settings.db_path)
     storage={}
     for name,path in {'work':settings.work_root,'publication':settings.publication_root,'state':settings.state_dir}.items():
         try:

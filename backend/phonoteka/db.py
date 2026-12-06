@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from . import audit_status
+from . import audit_status, publication_signal
 
 SCHEMA_VERSION = 2
 
@@ -70,7 +70,8 @@ def transaction(path: Path):
     try:
         db.execute("BEGIN IMMEDIATE")
         yield db
-        db.commit()
+        with publication_signal.before_commit(db):
+            db.commit()
     except BaseException:
         db.rollback()
         raise
