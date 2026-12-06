@@ -6,7 +6,7 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
-from integrations.music_sync import music_sync as sync
+from phonoteka import music_sync as sync
 from phonoteka import db, media
 from phonoteka.app import create_app
 from test_backend import accept_publication_review, authenticated, drain, job, settings, synthetic
@@ -21,7 +21,7 @@ def run_job(client, headers, config, kind, ids=None, params=None):
 
 
 class Scenario:
-    def __init__(self, settings, client):
+    def __init__(self, settings, client, identity_kind):
         self.settings = settings
         self.client = client
         self.headers = authenticated(client, settings)
@@ -34,7 +34,10 @@ class Scenario:
         self.state.mkdir()
         info = self.music.stat()
         self.config = {"music": str(self.music), "ready": str(settings.publication_root / "Ready"),
-                       "api_url": settings.app_url, "music_identity": [info.st_dev, info.st_ino]}
+                       "api_url": settings.app_url,
+                       "music_identity": (sync.music_root_identity(self.music) if identity_kind == "persistent"
+                                          else [info.st_dev, info.st_ino])}
+        (settings.publication_root / "Ready").mkdir(parents=True, exist_ok=True)
         (self.state / "state.json").write_text(json.dumps({"schema": 1, "music_identity": self.config["music_identity"],
                                                            "tracks": {}, "conflicts": {}, "pending": None,
                                                            "delivered_count": 0, "queue": {}, "seen_jobs": []}), encoding="utf-8")
@@ -62,11 +65,11 @@ class Scenario:
         return self.music / record["path"], record["sha256"]
 
 
-@pytest.fixture
-def scenario(settings):
+@pytest.fixture(params=["legacy", "persistent"])
+def scenario(settings, request):
     writable = replace(settings, read_only=False, storage_verified=True)
     with TestClient(create_app(writable), base_url=writable.app_url) as client:
-        yield Scenario(writable, client)
+        yield Scenario(writable, client, request.param)
 
 
 def test_native_publication_replaces_only_after_confirmation(scenario):
@@ -119,6 +122,95 @@ def test_idle_delivery_reads_only_catalogue_revision_and_wakes_on_publication(sc
     assert delivery.cycle()["delivered_count"] == 1
     assert "/api/jobs" in reads
     assert delivery.state["publication_revision"] != revision
+
+
+def test_existing_ledger_gains_idle_receipt_without_recopying_or_rebinding(scenario, monkeypatch):
+    target, before = scenario.initial_delivery()
+    inode = target.stat().st_ino
+    state_path = scenario.state / "state.json"
+    established = json.loads(state_path.read_text(encoding="utf-8"))
+    established.pop("publication_revision")
+    state_path.write_text(json.dumps(established), encoding="utf-8")
+    reads = []
+    get = sync.Catalogue.get
+
+    def observe(catalogue, path, **params):
+        reads.append(path)
+        return get(catalogue, path, **params)
+
+    monkeypatch.setattr(sync.Catalogue, "get", observe)
+    delivery = scenario.delivery()
+    assert delivery.cycle()["delivered_count"] == 1
+    assert "/api/jobs" in reads
+    stored = json.loads(state_path.read_text(encoding="utf-8"))
+    receipt = stored.pop("publication_revision")
+    assert stored == established
+
+    # The receipt survives a fresh process while the DSM ledger remains bound.
+    reads.clear()
+    restarted = scenario.delivery()
+    assert restarted.cycle()["delivered_count"] == 1
+    assert reads == ["/api/jobs/publication-revision"]
+    assert restarted.state["publication_revision"] == receipt
+    assert target.stat().st_ino == inode
+    assert media.sha256_file(target) == before
+
+
+def test_publication_settled_during_catalogue_scan_is_not_hidden_by_idle_receipt(scenario, monkeypatch):
+    delivery = scenario.delivery()
+    get = delivery.catalogue.get
+    published = []
+
+    def settle_after_publish_page(path, **params):
+        result = get(path, **params)
+        if path == "/api/jobs" and params.get("kind") == "publish" and not published:
+            published.append(scenario.publish())
+        return result
+
+    monkeypatch.setattr(delivery.catalogue, "get", settle_after_publish_page)
+    assert delivery.cycle()["delivered_count"] == 0
+    assert len(published) == 1
+    assert "publication_revision" not in delivery.state
+    assert "publication_revision" not in json.loads((scenario.state / "state.json").read_text(encoding="utf-8"))
+
+    # A process restart must scan again and discover the publication it missed.
+    restarted = scenario.delivery()
+    assert restarted.cycle()["delivered_count"] == 1
+    record = restarted.state["tracks"][scenario.track]
+    assert media.sha256_file(scenario.music / record["path"]) == record["sha256"]
+    assert restarted.state["publication_revision"]
+
+
+def test_queued_delivery_rechecks_publication_gate_when_revision_is_unchanged(scenario, monkeypatch):
+    scenario.publish()
+    delivery = scenario.delivery()
+
+    def hold_destination(_approved):
+        raise sync.Deferred("destination_busy")
+
+    with monkeypatch.context() as pending:
+        pending.setattr(delivery, "deliver", hold_destination)
+        assert delivery.cycle()["deferred"] == {scenario.track: "destination_busy"}
+    revision = delivery.state["publication_revision"]
+    get = delivery.catalogue.get
+    reads = []
+    publication_path = f"/api/tracks/{scenario.track}/publication"
+
+    def revoked_gate(path, **params):
+        reads.append(path)
+        result = get(path, **params)
+        if path == publication_path:
+            # Rights may expire after publication without changing its job.
+            result["gate"]["state"] = "blocked"
+        return result
+
+    monkeypatch.setattr(delivery.catalogue, "get", revoked_gate)
+    result = delivery.cycle()
+    assert "/api/jobs" not in reads and publication_path in reads
+    assert delivery.state["publication_revision"] == revision
+    assert result["deferred"] == {scenario.track: "publication_review_required"}
+    assert result["delivered_count"] == 0 and result["eligible_changes"] == 1
+    assert not list(scenario.music.iterdir())
 
 
 def test_untracked_ready_and_unsettled_publication_are_held(scenario):

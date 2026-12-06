@@ -2,6 +2,8 @@
 
 The optional `python -m phonoteka.music_sync` process delivers only settled, accepted Ready publications whose receipts match committed history. It needs separately prepared configuration and a delivery ledger; starting the application does not enable it. Existing paths remain stable. Conflicting external edits are retained for review. Atomic replacement preserves the displaced revision and access metadata, including Drive index hard links. The process does not approve proposals or lyrics.
 
+The delivery image runs the packaged module. Keep the existing configuration and ledger mounts when updating it. On its first successful check, the process records the publication revision after reading the settled jobs. An unchanged revision skips pagination, while queued files still go through the publication check before writing to Music.
+
 ## Directory identity
 
 New `music_identity` values use an object with `kind: "statvfs-fsid-inode-v1"`, a nonzero filesystem ID as 16 lowercase hexadecimal characters, and a positive directory inode as a decimal string. The ID is read from an opened directory descriptor using `fstatvfs`; every path component is opened without following symbolic links. The configured identity must exactly match the ledger and mounted directory. Unknown identities or unavailable filesystem IDs stop delivery.

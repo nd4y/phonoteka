@@ -188,8 +188,23 @@ class Catalogue:
             self.jobs[job_id] = self.get("/api/jobs/" + job_id)
         return self.jobs[job_id]
 
+    def publication_revision(self):
+        try:
+            result = self.get("/api/jobs/publication-revision")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None  # Older application releases support the full history API.
+            raise
+        value = result.get("revision") if isinstance(result, dict) else None
+        if not isinstance(value, str) or not HEX.fullmatch(value):
+            raise Deferred("invalid_publication_revision")
+        return value
+
     def ingest(self, state):
         """Persist a queue from settled jobs before touching any destination."""
+        revision = self.publication_revision()
+        if revision and revision == state.get("publication_revision"):
+            return False
         seen = set(state["seen_jobs"])
         incoming = []
         for kind in ("publish", "rollback_ready"):
@@ -203,8 +218,7 @@ class Catalogue:
                 if not items or page * 50 >= result["total"]:
                     break
                 page += 1
-        if not incoming:
-            return False
+        changed = False
         for item in sorted(incoming, key=lambda x: (x["updated_at"], x["id"])):
             if item["state"] in SETTLED:
                 job = self.job(item["id"])
@@ -217,8 +231,15 @@ class Catalogue:
                             raise Deferred("invalid_track_id")
                         state["queue"][track_id] = job["id"]
             seen.add(item["id"])
-        state["seen_jobs"] = sorted(seen)
-        return True
+            changed = True
+        if changed:
+            state["seen_jobs"] = sorted(seen)
+        # A publication can settle between pages. Only skip further full scans
+        # when the catalogue still has exactly the same settled jobs.
+        if revision and revision == self.publication_revision():
+            state["publication_revision"] = revision
+            changed = True
+        return changed
 
     def approved(self, track_id: str) -> Approved:
         if not ID.fullmatch(track_id):
@@ -455,6 +476,7 @@ class Delivery:
         self.finish(pending)
 
     def cycle(self):
+        self.catalogue.jobs.clear()
         self.check_root()
         self.reconcile_pending()
         if self.catalogue.ingest(self.state):
@@ -521,13 +543,20 @@ def main():
     ) as client:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         last = None
+        last_written = 0
+        delivery = None
         while not stop.is_set():
             try:
-                status = Delivery(config, args.state, client).cycle()
+                if delivery is None:
+                    delivery = Delivery(config, args.state, client)
+                status = delivery.cycle()
             except (Deferred, OSError, httpx.HTTPError, media.MediaError, ValueError, KeyError) as exc:
+                delivery = None
                 status = {"observed_at": time.time(), "state": "blocked", "reason": reason(exc)}
-            media._journal(status_path, status)
             summary = {k: v for k, v in status.items() if k != "observed_at"}
+            if args.once or summary != last or time.monotonic() - last_written >= 120:
+                media._journal(status_path, status)
+                last_written = time.monotonic()
             if summary != last:
                 print(json.dumps({"event": "music_sync_status", **summary}), flush=True)
                 last = summary
