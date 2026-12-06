@@ -6,7 +6,6 @@ Neither a timeout nor a process restart can return the reserved call allowance.
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
-import math
 import re
 import time
 import uuid
@@ -27,6 +26,39 @@ INPUT=ContextVar('provider_input_revision',default=(None,'unknown'))
 RECOGNITION=ContextVar('provider_recognition_identity',default=(None,None))
 REQUEST=ContextVar('provider_request_attempt_state',default=None)
 PROCESS_ID=str(uuid.uuid4())
+
+ATTEMPT_KEYS = "key LIKE 'provider_attempt:%'"
+ATTEMPT_DEADLINE_INDEX = 'provider_attempt_deadline'
+
+
+def _deadline_expression():
+    # Built-in SQL only, so an older writer can still maintain the index.
+    body = '(CASE WHEN json_valid(value) THEN value END)'
+    state_type = f"json_type({body},'$.state')"
+    unfinished = f"json_extract({body},'$.state') IN ('reserved','sent')"
+    timestamp = f"(CASE WHEN {unfinished} THEN '$.reserved_at' ELSE '$.finished_at' END)"
+    timestamp_type = f'json_type({body},{timestamp})'
+    lifetime = f'(CASE WHEN {unfinished} THEN {STALE_SECONDS} ELSE {RETENTION_SECONDS} END)'
+    # A terminal record without a finish time is parked. Malformed rows are
+    # always handed to the existing strict reader instead of silently parked.
+    return f"""(CASE
+        WHEN {state_type} IS NULL OR {state_type} IN ('array','object') THEN -1e999
+        WHEN {timestamp_type} IN ('integer','real','true','false')
+            THEN json_extract({body},{timestamp})+{lifetime}
+        WHEN ({unfinished}) IS NOT TRUE AND {timestamp_type} IS NULL THEN NULL
+        ELSE -1e999 END)"""
+
+
+ATTEMPT_DEADLINE = _deadline_expression()
+ATTEMPTS_DUE_SQL = (
+    f'SELECT key,value FROM settings INDEXED BY {ATTEMPT_DEADLINE_INDEX} '
+    f'WHERE {ATTEMPT_KEYS} AND {ATTEMPT_DEADLINE}<?'
+)
+
+
+def install_deadline_index(conn):
+    conn.execute(f'CREATE INDEX IF NOT EXISTS {ATTEMPT_DEADLINE_INDEX} '
+                 f'ON settings({ATTEMPT_DEADLINE}) WHERE {ATTEMPT_KEYS}')
 
 
 class UsageError(Exception):
@@ -74,15 +106,13 @@ def _maintain(conn,now,force=False):
     if schedule and (schedule['due'] is None or schedule['due']>now):return
     row=conn.execute("SELECT value FROM settings WHERE key='provider_attempt_sweep_at'").fetchone()
     if not force and row and now<float(row[0])+60:return
-    deadlines=[]
-    for row in conn.execute("SELECT key,value FROM settings WHERE key LIKE 'provider_attempt:%'").fetchall():
+    for row in conn.execute(ATTEMPTS_DUE_SQL, (now,)).fetchall():
         value=json.loads(row['value'])
         if value['state'] in {'reserved','sent'}:
             deadline=value['reserved_at']+STALE_SECONDS
             if deadline<now:
                 value.update(state='unknown_outcome',code='executor_lost',finished_at=now)
                 conn.execute('UPDATE settings SET value=? WHERE key=?',(db.encode(value),row['key']))
-                deadline=now+RETENTION_SECONDS
         else:
             # Missing finished_at never expired in the original sweep; a later
             # payload edit still invalidates this parked record atomically.
@@ -90,14 +120,14 @@ def _maintain(conn,now,force=False):
             deadline=value['finished_at']+RETENTION_SECONDS
             if deadline<now:
                 conn.execute('DELETE FROM settings WHERE key=?',(row['key'],))
-                continue
-        try:
-            if math.isfinite(deadline):deadlines.append(float(deadline))
-        except OverflowError:
-            pass  # An unbounded positive timestamp cannot expire at a finite clock.
     conn.execute("INSERT OR REPLACE INTO settings VALUES('provider_attempt_sweep_at',?)",(str(now),))
     # Source-row invalidation and the new deadline share the writer transaction.
-    conn.execute('UPDATE attempt_sweep_schedule SET due=? WHERE singleton=1',(min(deadlines) if deadlines else None,))
+    next_due = conn.execute(
+        f'SELECT {ATTEMPT_DEADLINE} FROM settings INDEXED BY {ATTEMPT_DEADLINE_INDEX} '
+        f'WHERE {ATTEMPT_KEYS} AND {ATTEMPT_DEADLINE}>-1e999 AND {ATTEMPT_DEADLINE}<1e999 '
+        f'ORDER BY {ATTEMPT_DEADLINE} LIMIT 1'
+    ).fetchone()
+    conn.execute('UPDATE attempt_sweep_schedule SET due=? WHERE singleton=1',(next_due[0] if next_due else None,))
 
 
 def recover_stale(settings,now=None):
