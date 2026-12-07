@@ -1,4 +1,5 @@
-# Deploy through Portainer. TRACE_ROOT contains only trace data and dedicated secrets.
+# Start this separate stack in Portainer for a diagnostic session.
+# Leave it stopped in disk-idle mode. TRACE_ROOT holds trace data and dedicated secrets.
 services:
   ingest:
     image: nginx@sha256:47928bf67eb62a1863cb08d9ecb52d3e704304ba614eaee17884204677702951
@@ -21,7 +22,7 @@ services:
       pipeline: {}
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
-    logging: {driver: json-file, options: {max-size: 5m, max-file: "2"}}
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
   collector:
     image: otel/opentelemetry-collector-contrib:0.163.2@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849
     container_name: phonoteka-otel-collector
@@ -38,7 +39,7 @@ services:
     networks: [pipeline]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
-    logging: {driver: json-file, options: {max-size: 5m, max-file: "2"}}
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
   jaeger:
     # 2.21+ removed search APIs used by Grafana 13.1's built-in Jaeger source.
     image: jaegertracing/jaeger:2.20.0@sha256:46a886260e04002d8f45e213fc39063fa11a50446048fdaa64786fc0840cb9f8
@@ -57,7 +58,7 @@ services:
     networks: [pipeline, bridge]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
-    logging: {driver: json-file, options: {max-size: 5m, max-file: "2"}}
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
 networks:
   ingest:
     name: phonoteka_trace_ingest

@@ -159,6 +159,11 @@ def test_metrics_reuses_catalogue_counts_and_refreshes_time_based_values(setting
         assert later['phonoteka_provider_cooldown_seconds',youtube] == 4
         assert later['phonoteka_collector_last_success_timestamp_seconds',()] == now
 
+        db.set_setting(settings.db_path, 'unrelated-observability-test', 'committed')
+        now += 6
+        assert samples(generate_latest(registry).decode())['phonoteka_collection_files',()] == 1
+        assert len(refreshes) == 1
+
         seed(settings, 'second.mp3')
         now += 6
         updated = samples(generate_latest(registry).decode())

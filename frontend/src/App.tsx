@@ -66,7 +66,7 @@ import { formatScannedFileSize } from "./scannedFileSize";
 import PwaStatus from "./PwaStatus";
 import { createPwaReloadGuard } from "./pwaReloadGuard";
 import { acceptDetailNavigation, loadLatestResult, loadOrderedResult } from "./detailNavigation";
-import { startStatusPolling } from "./statusPolling";
+import { followAppEvents, observeForeground } from "./foregroundActivity";
 import { useOwnerActivity } from "./ownerActivity";
 import { JobsView } from "./JobsView";
 import { clearView, readSourcesOpen, readView, saveSourcesOpen } from "./viewState";
@@ -90,7 +90,7 @@ import PublicationPanel from "./PublicationPanel";
 import { SidecarPublicationPanel } from "./SidecarPublicationPanel";
 import { WebhooksPanel } from "./WebhooksPanel";
 import RetentionPanel from "./RetentionPanel";
-import { jobNames, needsLiveJobUpdates } from "./jobs";
+import { jobNames } from "./jobs";
 import { changedTags, editorBaseline, editorDraftChanged, lyricsDraftChanged } from "./edits";
 import { formatTime, parseLyrics, parseTime, serializeLyrics, validateLyrics } from "./lyrics";
 import type { LyricLine } from "./lyrics";
@@ -760,9 +760,8 @@ export default function App() {
   const catalogRead = useRef<AbortController | null>(null);
   const detailSequence = useRef(0);
   const statusSequence = useRef({ issued: 0, committed: 0 });
-  const statusBusy = useRef(false);
-  statusBusy.current = jobs.some(needsLiveJobUpdates);
-  const statusPolling = useRef<ReturnType<typeof startStatusPolling> | null>(null);
+  const statusAvailable = useRef(true);
+  const appEvents = useRef<ReturnType<typeof followAppEvents> | null>(null);
   const refreshSession = useCallback(async () => {
     try {
       const value = await api<Session>("/auth/session");
@@ -945,33 +944,47 @@ export default function App() {
           if (signal?.aborted || !authenticated.current) return;
           if (results[0].status === "fulfilled") setSummary(results[0].value);
           if (results[1].status === "fulfilled") {
-            statusBusy.current = results[1].value.items.some(needsLiveJobUpdates);
             setJobs(results[1].value.items);
           }
           const failures = results.flatMap((result) =>
             result.status === "rejected" ? [messageFor(result.reason)] : [],
           );
+          statusAvailable.current = failures.length === 0;
           setStatusError([...new Set(failures)].join(" "));
         },
         (err) => {
-          if (!signal?.aborted && authenticated.current) setStatusError(messageFor(err));
+          if (!signal?.aborted && authenticated.current) {
+            statusAvailable.current = false;
+            setStatusError(messageFor(err));
+          }
         },
       );
     },
     [session?.authenticated],
   );
+  const refreshStatus = useCallback(() => {
+    appEvents.current?.reconnect();
+    return loadStatus();
+  }, [loadStatus]);
   useEffect(() => {
     if (!session?.authenticated) return;
-    const polling = startStatusPolling(loadStatus, () => statusBusy.current);
-    statusPolling.current = polling;
+    statusAvailable.current = true;
+    const observer = observeForeground(
+      loadStatus,
+      () => statusAvailable.current,
+      document,
+      window,
+      undefined,
+      false,
+    );
+    const stream = followAppEvents();
+    appEvents.current = stream;
     return () => {
-      polling.stop();
-      if (statusPolling.current === polling) statusPolling.current = null;
+      stream.stop();
+      observer.stop();
+      if (appEvents.current === stream) appEvents.current = null;
     };
   }, [loadStatus, session?.authenticated]);
-  useEffect(() => {
-    statusPolling.current?.update();
-  }, [jobs]);
   const completedJobs = jobs
     .filter((job) => !activeStates.includes(job.state))
     .map((job) => `${job.id}:${job.state}`)
@@ -1645,7 +1658,7 @@ export default function App() {
             {statusError && (
               <ErrorBox
                 message={`Статус не обновлён: ${statusError}`}
-                retry={() => void loadStatus()}
+                retry={() => void refreshStatus()}
               />
             )}
             {notice && (
@@ -2168,7 +2181,7 @@ export default function App() {
                   })
                 }
                 jobs={jobs}
-                refresh={loadStatus}
+                refresh={refreshStatus}
                 onCancel={async (id) => {
                   await api(`/jobs/${encodeURIComponent(id)}/cancel`, {
                     method: "POST",

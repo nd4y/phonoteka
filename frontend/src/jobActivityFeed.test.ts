@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { subscribeJobActivity } from "./jobActivityFeed";
+import { followAppEvents } from "./foregroundActivity";
 import type { ActivityFeedState } from "./jobActivityFeed";
 
 class Stream extends EventTarget {
@@ -31,10 +32,10 @@ class Stream extends EventTarget {
     );
   }
 }
-const snapshot = (id = "one", cursor = 1, state = "running") =>
+const snapshot = (id = "one", cursor = 1, state = "running", stage = "") =>
   new Response(
     JSON.stringify({
-      job: { id, state },
+      job: { id, state, stage },
       cursor,
       events: [{ id: cursor, message: `Снимок ${id}` }],
       active_items: [],
@@ -46,10 +47,9 @@ const snapshot = (id = "one", cursor = 1, state = "running") =>
 const feeds: ReturnType<typeof subscribeJobActivity>[] = [];
 function subscribe(id = "one") {
   const publish = vi.fn<(state: ActivityFeedState) => void>();
-  const refresh = vi.fn();
-  const feed = subscribeJobActivity(id, publish, refresh);
+  const feed = subscribeJobActivity(id, publish);
   feeds.push(feed);
-  return { ...feed, publish, refreshJobs: refresh, latest: () => publish.mock.calls.at(-1)![0] };
+  return { ...feed, publish, latest: () => publish.mock.calls.at(-1)![0] };
 }
 beforeEach(() => {
   vi.useFakeTimers();
@@ -66,7 +66,7 @@ afterEach(() => {
 });
 
 describe("live job subscription recovery", () => {
-  it("recovers a stalled snapshot without a page reload or replaying the job", async () => {
+  it("pauses after a stalled snapshot and can recover on an explicit refresh", async () => {
     const fetch = vi
       .fn()
       .mockImplementationOnce(
@@ -83,7 +83,9 @@ describe("live job subscription recovery", () => {
     await vi.advanceTimersByTimeAsync(25_000);
     expect(feed.latest().connection).toBe("reconnecting");
     expect(feed.latest().error).toContain("25 секунд");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(fetch).toHaveBeenCalledOnce();
+    await feed.refresh();
     expect(feed.latest().activity?.cursor).toBe(28);
     expect(feed.latest().error).toBe("");
     expect(Stream.instances).toHaveLength(1);
@@ -92,10 +94,11 @@ describe("live job subscription recovery", () => {
       "/api/jobs/one/activity?limit=200",
     ]);
   });
-  it("recreates a permanently closed stream from a fresh snapshot cursor", async () => {
+  it("checks a closed stream once and opens from a fresh cursor on foreground activation", async () => {
     const fetch = vi
       .fn()
       .mockResolvedValueOnce(snapshot())
+      .mockResolvedValueOnce(snapshot("one", 25))
       .mockResolvedValueOnce(snapshot("one", 25));
     vi.stubGlobal("fetch", fetch);
     const feed = subscribe();
@@ -104,7 +107,11 @@ describe("live job subscription recovery", () => {
     old.opened();
     old.failed();
     expect(feed.latest().connection).toBe("reconnecting");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(Stream.instances).toHaveLength(1);
+    window.dispatchEvent(new Event("focus"));
+    await feed.refresh();
     expect(Stream.instances).toHaveLength(2);
     expect(Stream.instances[1].url).toContain("after=25");
     Stream.instances[1].opened();
@@ -112,18 +119,19 @@ describe("live job subscription recovery", () => {
     expect(feed.latest().connection).toBe("live");
     expect(feed.latest().events.map((event) => event.id)).toEqual([1, 25]);
   });
-  it("keeps a stream that is still performing native reconnection", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation(() => Promise.resolve(snapshot())),
-    );
+  it("stops native reconnection and does not poll a quiet open stream", async () => {
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(snapshot()));
+    vi.stubGlobal("fetch", fetch);
     const feed = subscribe();
     await feed.refresh();
-    Stream.instances[0].failed(false);
-    await vi.advanceTimersByTimeAsync(12000);
-    expect(Stream.instances).toHaveLength(1);
     Stream.instances[0].opened();
-    expect(feed.latest().connection).toBe("live");
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(fetch).toHaveBeenCalledOnce();
+    Stream.instances[0].failed(false);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(Stream.instances).toHaveLength(1);
+    expect(Stream.instances[0].readyState).toBe(Stream.CLOSED);
   });
   it("recovers after the initial HTTP failure and does not need a page reload", async () => {
     vi.stubGlobal(
@@ -133,7 +141,9 @@ describe("live job subscription recovery", () => {
     const feed = subscribe();
     await feed.refresh();
     expect(feed.latest().error).toContain("соединение");
-    await vi.advanceTimersByTimeAsync(6000);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(Stream.instances).toHaveLength(0);
+    await feed.refresh();
     expect(Stream.instances).toHaveLength(1);
     expect(feed.latest().error).toBe("");
   });
@@ -176,7 +186,6 @@ describe("live job subscription recovery", () => {
     window.dispatchEvent(new Event("online"));
     await vi.advanceTimersByTimeAsync(12000);
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(feed.refreshJobs).not.toHaveBeenCalled();
     expect(feed.publish).toHaveBeenCalledTimes(count);
   });
   it("uses the normal session-expiry path when reconnecting receives 401", async () => {
@@ -220,6 +229,28 @@ describe("job activity has no idle background work", () => {
       expect(vi.getTimerCount()).toBe(0);
     },
   );
+  it("loads a parked job again only after a committed change announces runnable work", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot("one", 1, "queued", "waiting_provider"))
+      .mockResolvedValueOnce(snapshot("one", 2, "running"));
+    vi.stubGlobal("fetch", fetch);
+    const appEvents = followAppEvents();
+    try {
+      const feed = subscribe();
+      await feed.refresh();
+      expect(feed.latest().connection).toBe("idle");
+      expect(Stream.instances).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetch).toHaveBeenCalledOnce();
+      Stream.instances[0].dispatchEvent(new Event("state_changed"));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(Stream.instances[1].url).toContain("/jobs/one/events?after=2");
+    } finally {
+      appEvents.stop();
+    }
+  });
   it("closes a live stream after the terminal snapshot and cannot reconnect it", async () => {
     const fetch = vi
       .fn()

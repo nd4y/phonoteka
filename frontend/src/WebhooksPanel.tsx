@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Bell, ChevronLeft, ChevronRight, Pause, Play, RefreshCw } from "lucide-react";
 import { api, messageFor } from "./api";
-import { startStatusPolling } from "./statusPolling";
+import { useForegroundRefresh } from "./foregroundActivity";
 import { needsWebhookUpdates } from "./webhookPolling";
 
 type Delivery = {
@@ -39,42 +39,25 @@ export function WebhooksPanel() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
-  const latest = useRef<Status | null>(null);
-  const observer = useRef<ReturnType<typeof startStatusPolling> | null>(null);
-  async function load() {
-    const result = await api<Status>(`/webhooks?page=${page}&page_size=20`);
-    latest.current = result;
-    setData(result);
-    observer.current?.update();
-  }
-  useEffect(() => {
-    let stopped = false;
-    async function refresh(signal: AbortSignal) {
-      try {
-        const result = await api<Status>(`/webhooks?page=${page}&page_size=20`, { signal });
-        if (!stopped && !signal.aborted) {
-          latest.current = result;
-          setData(result);
-          setError("");
-        }
-      } catch (err) {
-        if (!stopped && !signal.aborted) setError(messageFor(err));
-      }
+  async function load(signal?: AbortSignal) {
+    const result = await api<Status>(`/webhooks?page=${page}&page_size=20`, { signal });
+    if (!signal?.aborted) {
+      setData(result);
+      setError("");
     }
-    const polling = startStatusPolling(
-      refresh,
-      () => needsWebhookUpdates(latest.current),
-      document,
-      window,
-      10000,
-    );
-    observer.current = polling;
-    return () => {
-      stopped = true;
-      polling.stop();
-      if (observer.current === polling) observer.current = null;
-    };
-  }, [page]);
+  }
+  const refresh = useForegroundRefresh(
+    async (signal) => {
+      try {
+        await load(signal);
+      } catch (err) {
+        if (!signal.aborted) setError(messageFor(err));
+        throw err;
+      }
+    },
+    page,
+    () => !error && needsWebhookUpdates(data),
+  );
   async function control(action: string, identity = "") {
     setBusy(identity || action);
     setError("");
@@ -108,9 +91,7 @@ export function WebhooksPanel() {
           className="icon-button"
           aria-label="Обновить уведомления"
           disabled={!!busy}
-          onClick={() => {
-            void load().catch((err) => setError(messageFor(err)));
-          }}
+          onClick={refresh}
         >
           <RefreshCw size={17} />
         </button>

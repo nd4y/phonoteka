@@ -50,9 +50,9 @@ class DatabaseCollector:
         conn = self.connection
         conn.execute('BEGIN')
         try:
-            # Establish the read snapshot before checking its generation.
-            conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
-            version = conn.execute('PRAGMA data_version').fetchone()[0]
+            # This read establishes the transaction's snapshot. Changes to
+            # unrelated settings, tokens and sessions do not affect it.
+            version = conn.execute('SELECT version FROM metrics_snapshot_version WHERE singleton=1').fetchone()[0]
             if version == self.snapshot_version:
                 snapshot = self.snapshot
             else:

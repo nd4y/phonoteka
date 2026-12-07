@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { startStatusPolling } from "./statusPolling";
+import { observeForeground } from "./foregroundActivity";
 import { needsWebhookUpdates } from "./webhookPolling";
 import type { WebhookObservation } from "./webhookPolling";
 
@@ -18,28 +18,28 @@ const idle = (): WebhookObservation => ({
   counts: { pending: 0, in_flight: 0, delivered: 20 },
 });
 
-it("keeps an idle webhook view quiet and observes a delivery only until completion", async () => {
+it("keeps the webhook view quiet until a commit or foreground activation", async () => {
   let status = idle();
   const visibility = Object.assign(new EventTarget(), { hidden: false });
   const events = new EventTarget();
+  const changes = new EventTarget();
   const refresh = vi.fn().mockResolvedValue(undefined);
-  const observer = startStatusPolling(
+  const observer = observeForeground(
     refresh,
     () => needsWebhookUpdates(status),
     visibility,
     events,
-    10000,
+    changes,
   );
   stop = observer.stop;
   await vi.advanceTimersByTimeAsync(600000);
   expect(refresh).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
   status = { ...status, counts: { pending: 1 } };
-  observer.update();
-  await vi.advanceTimersByTimeAsync(10000);
+  changes.dispatchEvent(new Event("state_changed"));
+  await vi.advanceTimersByTimeAsync(0);
   expect(refresh).toHaveBeenCalledTimes(2);
   status = idle();
-  observer.update();
   expect(vi.getTimerCount()).toBe(0);
   events.dispatchEvent(new Event("focus"));
   await vi.advanceTimersByTimeAsync(0);
@@ -50,12 +50,11 @@ it("does not poll deliveries in a hidden view, and refreshes on return", async (
   const status = { ...idle(), counts: { in_flight: 1 } };
   const visibility = Object.assign(new EventTarget(), { hidden: true });
   const refresh = vi.fn().mockResolvedValue(undefined);
-  const observer = startStatusPolling(
+  const observer = observeForeground(
     refresh,
     () => needsWebhookUpdates(status),
     visibility,
     new EventTarget(),
-    10000,
   );
   stop = observer.stop;
   await vi.advanceTimersByTimeAsync(60000);

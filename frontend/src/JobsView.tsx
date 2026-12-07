@@ -222,10 +222,6 @@ export function JobsView({ jobs, refresh, onCancel, onOpenTrack }: Props) {
   const [refreshing, setRefreshing] = useState(false);
   const refreshSelected = useRef<(() => Promise<void>) | null>(null);
   const selectionInitialized = useRef(jobs.length > 0);
-  const currentRefresh = useRef(refresh);
-  useEffect(() => {
-    currentRefresh.current = refresh;
-  }, [refresh]);
   useEffect(() => {
     if (selectedId) {
       try {
@@ -248,9 +244,7 @@ export function JobsView({ jobs, refresh, onCancel, onOpenTrack }: Props) {
 
   useEffect(() => {
     if (!selectedId) return;
-    const feed = subscribeJobActivity(selectedId, setFeedState, () => {
-      void currentRefresh.current().catch(() => undefined);
-    });
+    const feed = subscribeJobActivity(selectedId, setFeedState);
     refreshSelected.current = feed.refresh;
     return () => {
       feed.stop();

@@ -1,6 +1,7 @@
 """Generated protobufs only; preserve OTLP data and the previous wire limits."""
 from io import BytesIO
 import os
+from queue import Queue
 import sys
 import threading
 from unittest.mock import patch
@@ -9,6 +10,35 @@ import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from phonoteka import tracing
+
+
+def test_export_blocks_without_spans_and_flushes_partial_batch_on_deadline(monkeypatch):
+    waits = Queue()
+    sent = Queue()
+
+    class RecordingCondition(threading.Condition):
+        def wait(self, timeout=None):
+            if threading.current_thread().name == 'otlp-export':
+                waits.put(timeout)
+            return super().wait(timeout)
+
+    def send(_processor, data, count):
+        sent.put((data, count))
+
+    monkeypatch.setattr(tracing.threading, 'Condition', RecordingCondition)
+    monkeypatch.setattr(tracing, '_encode_export_batch', lambda batch: ([(b'trace', len(batch))], 0))
+    monkeypatch.setattr(tracing.BoundedProcessor, '_send', send)
+    processor = tracing.BoundedProcessor('https://localhost/generated', None)
+    try:
+        assert waits.get(timeout=3) is None
+        processor.on_end(object())
+        assert 0 < waits.get(timeout=3) <= 1
+        assert sent.get(timeout=3) == (b'trace', 1)
+        assert waits.get(timeout=3) is None
+    finally:
+        processor.shutdown()
+        processor.thread.join(3)
+    assert not processor.thread.is_alive()
 
 
 def test_quantized_export_preserves_real_sdk_spans_and_atomic_encoding_failure():

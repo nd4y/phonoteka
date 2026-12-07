@@ -11,7 +11,7 @@ import {
 } from "./preparationBatch";
 import { readPlanPage } from "./readPlanPage";
 import { preparationStopMessage } from "./jobs";
-import { startPreparationPolling } from "./preparationPolling";
+import { useForegroundRefresh } from "./foregroundActivity";
 import "./ConfirmedFieldsPanel.css";
 
 type Change = {
@@ -101,20 +101,25 @@ export function ConfirmedFieldsPanel({
   const prepKey = useRef({ body: "", key: "" });
   const prepVersion = useRef(0);
   const prepActive = preparation.state === "active";
-  useEffect(() => {
-    let disposed = false;
-    const stop = startPreparationPolling(async (signal) => {
+  const [preparationError, setPreparationError] = useState("");
+  const refreshPreparation = useForegroundRefresh(
+    async (signal) => {
       const version = prepVersion.current;
-      const value = await api<Preparation>("/metadata-preparation", { signal });
-      if (!disposed && version === prepVersion.current) {
-        setPreparation(value);
+      try {
+        const value = await api<Preparation>("/metadata-preparation", { signal });
+        if (!signal.aborted && version === prepVersion.current) {
+          setPreparation(value);
+          setPreparationError("");
+        }
+      } catch (problem) {
+        if (!signal.aborted && version === prepVersion.current)
+          setPreparationError(messageFor(problem));
+        throw problem;
       }
-    }, prepActive);
-    return () => {
-      disposed = true;
-      stop();
-    };
-  }, [prepActive]);
+    },
+    "metadata-preparation",
+    () => prepActive && !preparationError,
+  );
   const serial = useRef(0),
     cancelled = useRef(false),
     lock = useRef(false);
@@ -682,6 +687,14 @@ export function ConfirmedFieldsPanel({
           {notice}{" "}
           <button className="button subtle" onClick={onJobs}>
             Открыть обработку
+          </button>
+        </p>
+      )}
+      {preparationError && (
+        <p className="error" role="alert">
+          {preparationError}{" "}
+          <button className="button subtle" onClick={refreshPreparation}>
+            Обновить подготовку
           </button>
         </p>
       )}

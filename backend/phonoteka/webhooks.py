@@ -18,7 +18,7 @@ from fastapi import Query, Request
 from fastapi.responses import JSONResponse
 import httpx
 
-from . import db, security
+from . import db, db_watch, security
 from .telemetry import log
 
 RUNTIME_KEY = 'webhook_runtime'
@@ -147,7 +147,6 @@ def claim(settings,now=None):
     now=time.time() if now is None else now
     with db.transaction(settings.db_path) as conn:
         config=runtime(conn)
-        _prune_terminal(conn,now)
         if not config.get('enabled') or _get(conn,PAUSE_KEY,'false')=='true' or _get(conn,'recovery_required','false')=='true':return None
         conn.execute("UPDATE webhook_outbox SET state=CASE WHEN attempts>=? THEN 'dead' ELSE 'pending' END,last_code='delivery_unknown_after_lease',lease_token=NULL,leased_until=NULL WHERE state='in_flight' AND leased_until<=?",(MAX_ATTEMPTS,now))
         row=conn.execute("SELECT * FROM webhook_outbox WHERE state='pending' AND attempts<? AND destination_id=? AND next_attempt<=? ORDER BY event_id LIMIT 1",(MAX_ATTEMPTS,config['destination_id'],now)).fetchone()
@@ -171,6 +170,19 @@ def complete(settings,row,code,delivered=False,permanent=False,now=None):
 def _prune_terminal(conn,now):
     # Only terminal records are eligible. Pending/reserved jobs are durable.
     conn.execute("DELETE FROM webhook_outbox WHERE state IN ('delivered','dead') AND (julianday(updated_at)<julianday(?,'unixepoch') OR id IN (SELECT id FROM webhook_outbox WHERE state IN ('delivered','dead') ORDER BY updated_at DESC,event_id DESC LIMIT -1 OFFSET 5000))",(now-7*86400,))
+
+
+def next_delivery(settings):
+    """Earliest real delivery or lease recovery, with no empty write transaction."""
+    with db.connect(settings.db_path) as conn:
+        config = runtime(conn)
+        if not config.get('enabled') or _get(conn, PAUSE_KEY, 'false') == 'true' or _get(conn, 'recovery_required', 'false') == 'true':
+            return None
+        due = conn.execute(
+            "SELECT MIN(next_attempt) FROM webhook_outbox WHERE state='pending' AND attempts<? AND destination_id=?",
+            (MAX_ATTEMPTS, config['destination_id'])).fetchone()[0]
+        lease = conn.execute("SELECT MIN(leased_until) FROM webhook_outbox WHERE state='in_flight'").fetchone()[0]
+        return min((value for value in (due, lease) if value is not None), default=None)
 
 
 class Sender:
@@ -205,13 +217,33 @@ class Sender:
         return True
 
     async def run(self,stop):
-        while not stop.is_set():
-            try:worked=await self.once()
-            except Exception:
-                # A notifier exception cannot alter a job or fail API startup.
-                log('webhook_sender_error',code='internal_error');worked=False
-            try:await asyncio.wait_for(stop.wait(),timeout=.2 if worked else 2)
-            except asyncio.TimeoutError:pass
+        async with db_watch.Watch(self.settings.db_path) as watch:
+            stopped = asyncio.create_task(stop.wait())
+            try:
+                while not stop.is_set():
+                    due = None
+                    try:
+                        due = await asyncio.to_thread(next_delivery, self.settings)
+                        if due is not None and due <= time.time():
+                            if await self.once():
+                                continue
+                            due = None
+                    except Exception:
+                        # Leave a dirty record under its durable lease. Wake on
+                        # the next change or on a known lease deadline.
+                        log('webhook_sender_error', code='internal_error')
+                        due = time.time() + 30 if due is not None else None
+                    changed = asyncio.create_task(watch.wait(None if due is None else max(0, due - time.time())))
+                    try:
+                        done, _ = await asyncio.wait((stopped, changed), return_when=asyncio.FIRST_COMPLETED)
+                        if changed in done:
+                            changed.result()
+                    finally:
+                        changed.cancel()
+                        await asyncio.gather(changed, return_exceptions=True)
+            finally:
+                stopped.cancel()
+                await asyncio.gather(stopped, return_exceptions=True)
 
 
 def status(settings):

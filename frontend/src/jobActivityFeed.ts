@@ -1,5 +1,6 @@
 import { api, messageFor } from "./api";
-import { mergeActivityEvents, needsLiveJobUpdates } from "./jobs";
+import { isActiveJob, mergeActivityEvents, needsLiveJobUpdates } from "./jobs";
+import { observeAppChanges } from "./foregroundActivity";
 import type { ActivityEvent, JobActivity } from "./jobs";
 
 export type ActivityFeedState = {
@@ -20,18 +21,15 @@ export const emptyActivityFeed = (jobId: string): ActivityFeedState => ({
 
 // Each subscription owns its requests, stream and timers. Closed EventSource
 // instances cannot reconnect themselves; ordinary CONNECTING ones still can.
-export function subscribeJobActivity(
-  jobId: string,
-  publish: (state: ActivityFeedState) => void,
-  refreshJobs: () => void,
-) {
+export function subscribeJobActivity(jobId: string, publish: (state: ActivityFeedState) => void) {
   let state = emptyActivityFeed(jobId);
   let stopped = false;
   let source: EventSource | undefined;
   let pending: Promise<void> | undefined;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
+  let snapshotDirty = false;
+  let transportFailed = false;
   const visible = () => !document.hidden;
   const available = () => !stopped && visible() && isOnline();
   const needsUpdates = () => !state.activity || needsLiveJobUpdates(state.activity.job);
@@ -40,19 +38,9 @@ export function subscribeJobActivity(
     source = undefined;
   }
   function clearTimers() {
-    clearTimeout(pollTimer);
-    pollTimer = undefined;
     clearTimeout(refreshTimer);
     refreshTimer = undefined;
-  }
-  function schedule() {
-    clearTimeout(pollTimer);
-    pollTimer = undefined;
-    if (available() && needsUpdates() && !pending)
-      pollTimer = setTimeout(() => {
-        pollTimer = undefined;
-        void load();
-      }, 6000);
+    snapshotDirty = false;
   }
   function update(patch: Partial<ActivityFeedState>) {
     if (!stopped) {
@@ -61,7 +49,11 @@ export function subscribeJobActivity(
     }
   }
   function connect(cursor: number) {
-    if (!available() || !needsUpdates()) return;
+    if (!available() || !needsUpdates() || transportFailed) return;
+    if (typeof EventSource === "undefined") {
+      update({ connection: "idle" });
+      return;
+    }
     if (source && source.readyState !== EventSource.CLOSED) {
       if (source.readyState === EventSource.OPEN) update({ connection: "live" });
       return;
@@ -75,29 +67,35 @@ export function subscribeJobActivity(
     };
     stream.onerror = () => {
       if (!current()) return;
+      // EventSource would retry forever even after an expired session or an
+      // unavailable origin. Recheck once, then wait for a foreground action.
+      clearTimers();
+      closeStream();
+      transportFailed = true;
       update({ connection: isOnline() ? "reconnecting" : "offline" });
-      if (stream.readyState === EventSource.CLOSED) {
-        stream.close();
-        source = undefined;
-      }
+      void load(false);
+    };
+    const refreshAfterChange = () => {
+      if (!current() || refreshTimer !== undefined) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined;
+        if (current()) {
+          if (pending) snapshotDirty = true;
+          else void load();
+        }
+      }, 350);
     };
     stream.addEventListener("job_activity", (event) => {
       if (!current()) return;
       try {
         const incoming = JSON.parse((event as MessageEvent<string>).data) as ActivityEvent;
         update({ events: mergeActivityEvents(state.events, [incoming]) });
-        if (!refreshTimer)
-          refreshTimer = setTimeout(() => {
-            refreshTimer = undefined;
-            if (current()) {
-              void load();
-              refreshJobs();
-            }
-          }, 350);
       } catch {
-        /* A periodic snapshot recovers a malformed/interrupted event. */
+        /* An authoritative snapshot recovers a malformed event. */
       }
+      refreshAfterChange();
     });
+    stream.addEventListener("state_changed", refreshAfterChange);
     stream.addEventListener("resync_required", () => {
       if (current()) {
         update({ events: [] });
@@ -105,11 +103,9 @@ export function subscribeJobActivity(
       }
     });
   }
-  function load(): Promise<void> {
+  function load(reconnect = true): Promise<void> {
     if (!available()) return Promise.resolve();
     if (pending) return pending;
-    clearTimeout(pollTimer);
-    pollTimer = undefined;
     const current = new AbortController();
     controller = current;
     pending = (async () => {
@@ -126,20 +122,27 @@ export function subscribeJobActivity(
             ? snapshot.events
             : mergeActivityEvents(state.events, snapshot.events),
         });
-        if (needsUpdates()) connect(snapshot.cursor);
-        else {
+        if (needsUpdates()) {
+          if (reconnect) connect(snapshot.cursor);
+        } else {
           clearTimers();
           closeStream();
           update({ connection: "idle" });
         }
       } catch (err) {
-        if (controller === current && !current.signal.aborted && available())
+        if (controller === current && !current.signal.aborted && available()) {
+          clearTimers();
+          closeStream();
           update({ error: messageFor(err), connection: "reconnecting" });
+        }
       } finally {
         if (controller === current) {
           controller = undefined;
           pending = undefined;
-          schedule();
+          if (snapshotDirty) {
+            snapshotDirty = false;
+            void load();
+          }
         }
       }
     })();
@@ -156,6 +159,7 @@ export function subscribeJobActivity(
   const offline = () => suspend();
   const wake = () => {
     if (available()) {
+      transportFailed = false;
       update({ connection: state.activity ? "reconnecting" : "connecting" });
       void load();
     }
@@ -168,14 +172,30 @@ export function subscribeJobActivity(
   window.addEventListener("online", wake);
   window.addEventListener("focus", wake);
   document.addEventListener("visibilitychange", visibilityChanged);
+  const stopObserving = observeAppChanges(() => {
+    // Held jobs have no per-job connection. Committed changes can move a
+    // parked job back into runnable work without a polling interval.
+    if (
+      !source &&
+      state.activity &&
+      isActiveJob(state.activity.job) &&
+      !state.error &&
+      !needsUpdates()
+    )
+      void load();
+  });
   publish(state);
   if (available()) void load();
   else suspend();
   return {
-    refresh: load,
+    refresh: () => {
+      transportFailed = false;
+      return load();
+    },
     stop() {
       stopped = true;
       suspend();
+      stopObserving();
       window.removeEventListener("offline", offline);
       window.removeEventListener("online", wake);
       window.removeEventListener("focus", wake);

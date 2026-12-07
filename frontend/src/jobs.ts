@@ -157,7 +157,7 @@ export function jobResultLabel(row: Record<string, unknown>): string {
   );
 }
 
-export const isActiveJob = (job: Job) =>
+export const isActiveJob = (job: Pick<Job, "state">) =>
   [
     "queued",
     "running",
@@ -174,20 +174,9 @@ export const needsJobAuthorization = (job: Job) =>
 // UI controls still consider held jobs active. Only work that can advance
 // without a person's decision needs continuous observation.
 export const needsLiveJobUpdates = (job: Pick<Job, "state" | "stage" | "retry_at">) => {
-  if (
-    job.state === "paused" ||
-    job.state === "waiting_authorization" ||
-    job.stage === "waiting_authorization"
-  )
+  if (["waiting_authorization", "waiting_provider", "waiting_storage"].includes(job.stage))
     return false;
-  if (["queued", "running", "pending", "waiting_provider", "waiting_storage"].includes(job.state))
-    return true;
-  return (
-    job.state === "deferred" &&
-    typeof job.retry_at === "number" &&
-    Number.isFinite(job.retry_at) &&
-    job.retry_at > 0
-  );
+  return ["queued", "running", "pending"].includes(job.state);
 };
 export function readyPublicationStatus(job: Job): {
   tone: "info" | "success" | "warning" | "error";
