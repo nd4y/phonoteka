@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from phonoteka import db, input_readiness, media, metadata_preparation as prep, provider_attempts
+from phonoteka import db, db_watch, input_readiness, media, metadata_preparation as prep, provider_attempts
 from phonoteka.worker import Worker
 from test_backend import drain, settings as base_settings
 from test_confirmed_fields import library
@@ -248,6 +248,42 @@ def test_two_real_scans_keep_other_rows_and_files_untouched_and_queue_search(lib
         assert conn.execute('SELECT kind FROM jobs WHERE id=?', (third['job_id'],)).fetchone()[0] == 'recognize'
     assert media.sha256_file(path) == before == sha
     assert client.post('/api/metadata-preparation/cancel', json={'id': client.get('/api/metadata-preparation').json()['id']}, headers=headers).status_code == 200
+
+
+def test_daemon_advances_explicit_preparation_after_committed_children(library, monkeypatch):
+    cfg, client, headers, tid, sha, path = library
+    setup(cfg, tid)
+    searches = []
+
+    async def search(self, job, item):
+        searches.append(item['track_id'])
+        return {'state': 'no_match'}
+
+    monkeypatch.setattr(Worker, 'analyze_item', search)
+    admitted = start(client, headers)
+    assert admitted.status_code == 202
+    assert admitted.json()['stage'] == 'scan_first'
+
+    async def exercise():
+        worker = Worker(cfg)
+        async with db_watch.Watch(cfg.db_path) as changes:
+            running = asyncio.create_task(worker.run())
+            try:
+                async with asyncio.timeout(10):
+                    while True:
+                        with db.connect(cfg.db_path) as conn:
+                            run = prep.load(conn)
+                        if run['state'] != 'active':
+                            return run
+                        await changes.wait()
+            finally:
+                worker.stopping = True
+                await asyncio.wait_for(running, 4)
+
+    result = asyncio.run(exercise())
+    assert result['state'] == 'review' and result['completed_stages'] == list(prep.STAGES)
+    assert searches == [tid]
+    assert media.sha256_file(path) == sha
 
 
 def test_idempotent_replay_after_scan_and_cancel_does_not_spend_again(library):

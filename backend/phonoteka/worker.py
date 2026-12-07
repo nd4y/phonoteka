@@ -1641,6 +1641,7 @@ class Worker:
                     await asyncio.to_thread(self.heartbeat)
                     heartbeat_task = asyncio.create_task(self.heartbeats())
                     maintenance_pending = False
+                    schedule_checked = False
                     while not self.stopping:
                         if heartbeat_task.done():
                             heartbeat_task.result()
@@ -1652,8 +1653,12 @@ class Worker:
                         try:
                             cleanup, attempts = await asyncio.to_thread(self.maintenance_requested)
                             started = False
-                            if await asyncio.to_thread(self.scheduling_due):
-                                started = await self.io(scheduling.tick,self.settings)
+                            # A one-shot drain takes one initial scheduler pass.
+                            # The daemon advances newly eligible stages on events.
+                            if not once or not schedule_checked:
+                                if await asyncio.to_thread(self.scheduling_due):
+                                    started = await self.io(scheduling.tick,self.settings)
+                                schedule_checked = True
                             if attempts or (started and await asyncio.to_thread(self.attempts_due)):
                                 await self.io(provider_attempts.recover_stale,self.settings)
                             if maintenance_pending or cleanup or (started and await asyncio.to_thread(self.cleanup_due)):
