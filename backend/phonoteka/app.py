@@ -400,32 +400,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/summary")
     def summary(request: Request):
         security.require_session(request, settings)
-        # Aggregate in SQLite rather than decoding all 10k documents under the
-        # Python GIL on every four-second status poll.
-        count = db.fetchone(settings.db_path, """WITH catalog AS (
-            SELECT *,COALESCE(json_extract(metadata,'$.format'),'unknown') AS fmt FROM tracks WHERE is_current=1
-        ) SELECT COUNT(*) AS total,
-          COALESCE(SUM(fmt='cue'),0) AS cue_sheets,
-          COALESCE(SUM(CASE WHEN fmt='cue' THEN COALESCE(json_array_length(metadata,'$.cue.tracks'),0) ELSE 0 END),0) AS cue_tracks,
-          COALESCE(SUM(CASE WHEN fmt='cue' THEN COALESCE(json_array_length(metadata,'$.cue.errors'),0)>0 OR status='missing'
-            ELSE status IN ('needs_review','conflict','error','missing') END),0) AS needs_review,
-          COALESCE(SUM(fmt<>'cue' AND (COALESCE(json_extract(metadata,'$.tags.title'),'') IN ('','[]') OR COALESCE(json_extract(metadata,'$.tags.artist'),'') IN ('','[]'))),0) AS missing_tags,
-          COALESCE(SUM(fmt<>'cue' AND NOT COALESCE(json_extract(metadata,'$.has_art'),0)),0) AS missing_art,
-          COALESCE(SUM(fmt<>'cue' AND COALESCE(json_extract(metadata,'$.lrc'),'')=''),0) AS missing_lyrics,
-          COALESCE(SUM(fmt<>'cue' AND COALESCE(json_extract(metadata,'$.publication.sha256')=sha256,0)),0) AS published
-          FROM catalog""")
-        # Materialize only the format before grouping so SQLite never spills
-        # full metadata documents into the temporary sorter on status polls.
-        formats = {row['format']: row['n'] for row in db.fetchall(settings.db_path, """WITH formats AS MATERIALIZED (
-            SELECT COALESCE(json_extract(metadata,'$.format'),'unknown') AS format FROM tracks WHERE is_current=1
-        ) SELECT format,COUNT(*) AS n FROM formats GROUP BY format""")}
-        active = db.fetchone(settings.db_path, "SELECT COUNT(*) AS n FROM jobs WHERE state IN ('queued','running','paused','waiting_authorization','waiting','waiting_provider','deferred','interrupted')")["n"]
-        heartbeat = worker_liveness.read(settings.db_path)
-        recovery=db.setting(settings.db_path,'recovery_required','false')=='true';writable=settings.writable and not recovery
+        counts = dict.fromkeys(('total', 'cue_tracks', 'missing_tags', 'missing_art', 'missing_lyrics', 'published'), 0)
+        formats = {}
         with db.connect(settings.db_path) as conn:
-            review_counts = review_queue.counts(review_queue.project(conn, settings))
-        count['needs_review'] = review_counts['total']
-        return {**count, "formats": formats, "active_jobs": active, "read_only": not writable,'recovery_required':recovery,
+            # Group the scalar flags and counts in one pass. Full track metadata
+            # stays out of SQLite's temporary sorter.
+            rows = conn.execute("""WITH catalog AS (
+                SELECT COALESCE(json_extract(metadata,'$.format'),'unknown') AS fmt, metadata,sha256
+                  FROM tracks WHERE is_current=1
+            ), flags AS MATERIALIZED (
+                SELECT fmt,
+                    CASE WHEN fmt='cue' THEN COALESCE(json_array_length(metadata,'$.cue.tracks'),0) ELSE 0 END AS cue_tracks,
+                    fmt<>'cue' AND (COALESCE(json_extract(metadata,'$.tags.title'),'') IN ('','[]')
+                        OR COALESCE(json_extract(metadata,'$.tags.artist'),'') IN ('','[]')) AS missing_tags,
+                    fmt<>'cue' AND NOT COALESCE(json_extract(metadata,'$.has_art'),0) AS missing_art,
+                    fmt<>'cue' AND COALESCE(json_extract(metadata,'$.lrc'),'')='' AS missing_lyrics,
+                    fmt<>'cue' AND COALESCE(json_extract(metadata,'$.publication.sha256')=sha256,0) AS published
+                FROM catalog
+            ) SELECT fmt, COUNT(*) AS total, SUM(cue_tracks) AS cue_tracks, SUM(missing_tags) AS missing_tags,
+                SUM(missing_art) AS missing_art, SUM(missing_lyrics) AS missing_lyrics, SUM(published) AS published
+            FROM flags GROUP BY fmt""")
+            for row in rows:
+                formats[row['fmt']] = row['total']
+                for key in counts:
+                    counts[key] += row[key]
+            active = conn.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','running','paused','waiting_authorization','waiting','waiting_provider','deferred','interrupted')").fetchone()[0]
+            flag = conn.execute("SELECT value FROM settings WHERE key='recovery_required'").fetchone()
+            recovery = flag is not None and flag['value'] == 'true'
+            review_counts = review_queue.catalogue_counts(conn, settings)
+        heartbeat = worker_liveness.read(settings.db_path)
+        writable = settings.writable and not recovery
+        return {**counts, "cue_sheets": formats.get('cue', 0), "needs_review": review_counts['total'],
+                "formats": formats, "active_jobs": active, "read_only": not writable,'recovery_required':recovery,
                 'review_counts': review_counts,
                 "worker": {**heartbeat, "online": worker_liveness.online(heartbeat)},
                 "capabilities": {"edit": True, "apply": writable, "publish": writable, "audit": True, "youtube": settings.youtube_enabled and not recovery, "metadata_search": settings.external_metadata and not recovery, "recognition": settings.external_fingerprints and not recovery, "cue_export": writable, "replaygain": not recovery, "asr": bool(settings.inference_url) and not recovery},
@@ -1341,7 +1347,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if first:
                         yield ": connected\n\n"
                         first = False
-                    boundary = await asyncio.to_thread(db.fetchone, settings.db_path, "SELECT MIN(id) AS first,MAX(id) AS last FROM events")
+                    boundary = await asyncio.to_thread(db.fetchone, settings.db_path, """SELECT
+                        (SELECT id FROM events ORDER BY id LIMIT 1) AS first,
+                        (SELECT id FROM events ORDER BY id DESC LIMIT 1) AS last""")
                     if after and boundary["first"] and after < boundary["first"]-1:
                         after = boundary["last"] or 0
                         yield f"id: {after}\nevent: resync_required\ndata: {{}}\n\n"

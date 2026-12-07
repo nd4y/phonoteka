@@ -58,6 +58,49 @@ def test_same_review_population_for_summary_filter_and_plan(client, settings):
     with db.connect(settings.db_path) as conn: assert conn.execute('SELECT COUNT(*) FROM proposals').fetchone()[0] == 3
 
 
+def test_catalogue_counts_classifies_only_candidates_with_same_categories(client, settings, monkeypatch):
+    cases = [
+        ('healthy', 'indexed', {}, None),
+        ('not-mixed', 'indexed', {'possible_mix': False}, None),
+        ('input', 'indexed', {'input_error': {'code': 'bad_audio'}}, 'file'),
+        ('cue', 'indexed', {'format': 'cue', 'cue': {'errors': ['missing_image']}}, 'file'),
+        ('empty-cue', 'indexed', {'format': 'cue', 'cue': {'errors': []}}, None),
+        ('legacy-mix', 'indexed', {'possible_mix': 1.0}, 'prepare'),
+        ('owned-mix', 'indexed', {}, 'listen'),
+        ('proposal', 'indexed', {}, 'choose'),
+        ('unresolved', 'needs_review', {}, 'choose'),
+        ('missing', 'missing', {}, 'file'),
+    ]
+    full_categories = {}
+    for name, status, updates, category in cases:
+        tid, sha = seed(settings, f'{name}.mp3')
+        full_categories[tid] = category
+        with db.transaction(settings.db_path) as conn:
+            metadata = json.loads(conn.execute('SELECT metadata FROM tracks WHERE id=?', (tid,)).fetchone()['metadata'])
+            metadata.update(updates)
+            metadata['tags']['title'] = [name]
+            if name == 'owned-mix':
+                # Existing projection also accepts a JSON-encoded classification.
+                metadata['recording_classification'] = db.encode({'kind': 'possible_mix', 'input_sha256': sha, 'origin': 'owner'})
+            conn.execute('UPDATE tracks SET metadata=?,status=? WHERE id=?', (db.encode(metadata), status, tid))
+        if name == 'proposal':
+            proposal(settings, tid, sha, {'tags': {'title': ['Changed']}})
+
+    with db.connect(settings.db_path) as conn:
+        full = review_queue.project(conn, settings)
+        assert {tid: item['category'] for tid, item in full.items()} == full_categories
+        seen = set()
+        original = review_queue.proposal_state
+
+        def observed(meta, revision, value):
+            seen.update(meta['tags']['title'])
+            return original(meta, revision, value)
+
+        monkeypatch.setattr(review_queue, 'proposal_state', observed)
+        assert review_queue.catalogue_counts(conn, settings) == review_queue.counts(full)
+        assert seen == {name for name, _, _, _ in cases} - {'healthy', 'not-mixed'}
+
+
 def test_only_latest_proposal_counts_and_multivalue_change_is_preserved(client, settings):
     authenticated(client, settings); tid, sha = seed(settings)
     proposal(settings, tid, sha, {'tags': {'title': ['Example', 'Variant']}})
