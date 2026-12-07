@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from . import audit_status, publication_signal
+from . import audit_status, db_watch, metrics_schema, publication_signal
 
 SCHEMA_VERSION = 2
 
@@ -30,9 +30,34 @@ def sqlite_busy(exc):
 
 
 class ClosingConnection(sqlite3.Connection):
+    notified_changes = 0
+
+    @contextmanager
+    def _before_commit(self):
+        if not self.in_transaction:
+            yield
+            return
+        with db_watch.before_commit(self.catalogue_path, self.total_changes != self.notified_changes):
+            with publication_signal.before_commit(self):
+                yield
+        self.notified_changes = self.total_changes
+        self.publication_changed = False
+
+    def commit(self):
+        with self._before_commit():
+            return super().commit()
+
+    def rollback(self):
+        super().rollback()
+        self.notified_changes = self.total_changes
+        self.publication_changed = False
+
     def __exit__(self, exc_type, exc_value, traceback):
         try:
-            return super().__exit__(exc_type, exc_value, traceback)
+            if exc_type is not None:
+                return super().__exit__(exc_type, exc_value, traceback)
+            with self._before_commit():
+                return super().__exit__(exc_type, exc_value, traceback)
         finally:
             self.close()
 
@@ -50,6 +75,7 @@ def configure_connection(db):
 
 def connect(path: Path, *, maintenance=False) -> sqlite3.Connection:
     db = sqlite3.connect(path, timeout=15, factory=ClosingConnection)
+    db.catalogue_path = path
     try:
         configure_connection(db)
         version=db.execute('PRAGMA user_version').fetchone()[0]
@@ -70,8 +96,7 @@ def transaction(path: Path):
     try:
         db.execute("BEGIN IMMEDIATE")
         yield db
-        with publication_signal.before_commit(db):
-            db.commit()
+        db.commit()
     except BaseException:
         db.rollback()
         raise
@@ -94,6 +119,7 @@ def initialize(path: Path, *, settings=None) -> None:
             create_trace_schema(db)
             from .idle_schema import install
             install(db)
+            metrics_schema.install(db)
             install_schema_guard(db, SCHEMA_VERSION, None)
             db.commit()
             return
@@ -102,6 +128,7 @@ def initialize(path: Path, *, settings=None) -> None:
         create_trace_schema(db)
         from .idle_schema import install
         install(db)
+        metrics_schema.install(db)
         install_schema_guard(db,0,None)
         db.execute('PRAGMA user_version=2')
         db.commit()

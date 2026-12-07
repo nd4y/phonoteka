@@ -1,5 +1,5 @@
 import type { Job } from "./types";
-import { isActiveJob } from "./jobs";
+import { isActiveJob, needsLiveJobUpdates } from "./jobs";
 import { countValue } from "./CollectionOverview";
 
 export type WorkflowAction =
@@ -48,22 +48,19 @@ export async function awaitReviewWrite(
   attempts = 30,
 ): Promise<ReviewWriteResult> {
   let job = initial;
+  const foreground = () =>
+    (typeof document === "undefined" || !document.hidden) &&
+    (typeof navigator === "undefined" || navigator.onLine !== false);
   for (let index = 0; index <= attempts; index++) {
     if (!current()) return "abandoned";
     if (job.state === "succeeded")
       return job.completed === 1 && job.failed === 0 ? "written" : "failed";
     if (!isActiveJob(job)) return "failed";
-    if (
-      (index > 0 &&
-        (job.state === "paused" ||
-          job.state === "waiting_authorization" ||
-          job.stage === "waiting_storage" ||
-          job.stage === "waiting_authorization")) ||
-      index === attempts
-    )
+    if ((index > 0 && !needsLiveJobUpdates(job)) || index === attempts || !foreground())
       return "pending";
     await pause();
     if (!current()) return "abandoned";
+    if (!foreground()) return "pending";
     job = await read(job.id);
   }
   return "pending";

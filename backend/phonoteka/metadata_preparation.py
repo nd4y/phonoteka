@@ -498,8 +498,10 @@ def tick(settings):
     with db.transaction(settings.db_path) as conn:
         run = load(conn)
         if run.get('state') == 'active':
+            previous = db.encode(run)
             advance(conn, settings, run)
-            save(conn, run)
+            if previous != db.encode(run):
+                save(conn, run)
 
 
 def authorize(settings, job):

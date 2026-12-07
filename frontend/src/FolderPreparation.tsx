@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, messageFor, requestId } from "./api";
 import { AudioCheckPanel } from "./AudioCheckPanel";
 import { CollectionEvidence } from "./CollectionEvidence";
+import { useForegroundRefresh } from "./foregroundActivity";
 import type { Summary } from "./types";
 
 type Run = {
@@ -135,31 +136,23 @@ export function FolderPreparation({
       });
     return () => controller.abort();
   }, [folder, generation]);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
+  const refreshPreparation = useForegroundRefresh(
+    async (signal) => {
       try {
         const state = await api<Run>("/preparation", {
-          signal: controller.signal,
+          signal,
         });
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         setRun(state);
         setStatusError("");
-        if (state.state === "active") timer = setTimeout(poll, 3000);
       } catch (e) {
-        if (!controller.signal.aborted) {
-          setStatusError(messageFor(e));
-          timer = setTimeout(poll, 10000);
-        }
+        if (!signal.aborted) setStatusError(messageFor(e));
+        throw e;
       }
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [generation]);
+    },
+    generation,
+    () => run?.state === "active" && !statusError,
+  );
   async function start() {
     if (action.current || !listing || !summary) return;
     action.current = true;
@@ -492,7 +485,10 @@ export function FolderPreparation({
       {(error || statusError) && (
         <p role="alert">
           {error || statusError}{" "}
-          <button className="button subtle" onClick={() => setGeneration((n) => n + 1)}>
+          <button
+            className="button subtle"
+            onClick={() => (error ? setGeneration((n) => n + 1) : refreshPreparation())}
+          >
             Обновить
           </button>
         </p>

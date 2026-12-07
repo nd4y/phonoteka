@@ -163,7 +163,7 @@ def check_job(active,kind):
         raise security.error(403,'scope_denied','Токен не разрешает этот вид задания')
 
 
-def bearer(request,settings):
+def bearer(request,settings,*,record_use=True):
     header=request.headers.get('authorization','')
     if not header.startswith('Bearer ') or not 32<len(header)<256:
         raise security.error(401,'invalid_api_token','Недействительный API-токен')
@@ -190,8 +190,11 @@ def bearer(request,settings):
     if not allowed:raise security.error(403,'scope_denied','Недостаточно прав API-токена')
     if request.headers.get('origin') not in (None,settings.app_url) or request.headers.get('sec-fetch-site')=='cross-site':
         raise security.error(403,'origin_denied','Межсайтовый запрос не разрешен')
-    with db.transaction(settings.db_path) as conn:conn.execute('UPDATE api_tokens SET last_used=? WHERE id=?',(time.time(),row['id']))
-    return {'auth_epoch':row['auth_epoch'],'api_token_id':row['id'],'scopes':sorted(scopes)}
+    if record_use:
+        with db.transaction(settings.db_path) as conn:
+            conn.execute('UPDATE api_tokens SET last_used=? WHERE id=?',(time.time(),row['id']))
+    return {'auth_epoch':row['auth_epoch'],'api_token_id':row['id'],'scopes':sorted(scopes),
+            'absolute_expires_at':row['expires']}
 
 
 def install(app,settings):

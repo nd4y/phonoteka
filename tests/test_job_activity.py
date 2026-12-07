@@ -1,9 +1,7 @@
 from datetime import datetime, timezone
 import uuid
 
-from starlette.requests import Request
-
-from phonoteka import db, job_activity
+from phonoteka import db, job_activity, streaming
 from test_backend import authenticated, client, settings, seed
 
 
@@ -178,12 +176,9 @@ def test_event_stream_filters_other_jobs_and_does_not_emit_raw_payload(client, s
     with db.transaction(settings.db_path) as conn:
         db.event(conn, "job_started", {"job_id": other["id"], "password": "not-for-this-stream"})
         db.event(conn, "job_progress", {"job_id": row["id"], "track_id": tid, "state": "running", "password": "not-for-any-stream"})
-    calls = 0
-    async def disconnected(_request):
-        nonlocal calls
-        calls += 1
-        return calls > 1
-    monkeypatch.setattr(Request, "is_disconnected", disconnected)
+    async def one_change(_request, _settings):
+        yield
+    monkeypatch.setattr(streaming, "changes", one_change)
     response = client.get(f"/api/jobs/{row['id']}/events?after=1")
     assert response.status_code == 200 and response.headers["x-accel-buffering"] == "no"
     assert "event: job_activity" in response.text and '"filename":"a.mp3"' in response.text

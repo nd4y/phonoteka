@@ -154,7 +154,7 @@ def _prune_sessions(conn, settings):
     _cleanup_activity(conn)
 
 
-def session_by_hash(settings: Settings, digest: str):
+def session_by_hash(settings: Settings, digest: str, *, cleanup_expired=True):
     if not re.fullmatch('[0-9a-f]{64}', digest):
         return None
     with db.connect(settings.db_path) as conn:
@@ -162,7 +162,7 @@ def session_by_hash(settings: Settings, digest: str):
         active = _valid_session(row, settings, time.time())
     if active:
         return active
-    if row:
+    if row and cleanup_expired:
         # Expiry may be observed between policy restarts or a concurrent touch.
         # Revalidate under the write lock; deletion never renews a session.
         with db.transaction(settings.db_path) as conn:
@@ -180,7 +180,7 @@ def public_session(settings: Settings, active):
             'activity_interval_seconds': SESSION_ACTIVITY_INTERVAL}
 
 
-def session(request: Request, settings: Settings):
+def session(request: Request, settings: Settings, *, cleanup_expired=True):
     if not settings.auth_enabled:
         # No persistent login cookie/session is issued in this explicitly open mode.
         # Re-enabling authentication immediately restores the normal cookie gate.
@@ -190,7 +190,7 @@ def session(request: Request, settings: Settings):
     token = request.cookies.get(cookie_name(settings), "")
     if not token or len(token) > 256:
         return None
-    return session_by_hash(settings, token_hash(token))
+    return session_by_hash(settings, token_hash(token), cleanup_expired=cleanup_expired)
 
 
 def record_activity(request: Request, settings: Settings):
@@ -214,12 +214,12 @@ def record_activity(request: Request, settings: Settings):
         return _valid_session(_session_row(conn, fresh['token_hash']), settings, now)
 
 
-def require_session(request: Request, settings: Settings, mutation=False, *, owner_only=False):
+def require_session(request: Request, settings: Settings, mutation=False, *, owner_only=False, record_use=True):
     if request.headers.get('authorization'):
         if owner_only:raise error(403,'owner_session_required','Нужна сессия владельца в браузере')
         from .automation import bearer
-        return bearer(request,settings)
-    active = session(request, settings)
+        return bearer(request,settings,record_use=record_use)
+    active = session(request, settings,cleanup_expired=record_use)
     if not active:
         raise error(401, "authentication_required", "Войдите в приложение")
     if mutation:

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, messageFor } from "./api";
+import { useForegroundRefresh } from "./foregroundActivity";
+import { isActiveJob } from "./jobs";
 
 type Plan = {
   id: string;
@@ -54,12 +56,12 @@ export function SidecarPublicationPanel({
   const serial = useRef(0),
     request = useRef<{ key: string; body: string } | null>(null);
   const idsKey = ids.join(",");
-  async function listing() {
+  async function listing(signal?: AbortSignal) {
     try {
-      const result = await api<{ items: Plan[] }>("/publication/sidecars");
-      setPlans(result.items);
+      const result = await api<{ items: Plan[] }>("/publication/sidecars", { signal });
+      if (!signal?.aborted) setPlans(result.items);
     } catch (err) {
-      setError(messageFor(err));
+      if (!signal?.aborted) setError(messageFor(err));
     }
   }
   useEffect(() => {
@@ -69,34 +71,34 @@ export function SidecarPublicationPanel({
     setError("");
     setBusy(false);
   }, [idsKey]);
-  useEffect(() => {
-    if (!jobId) return;
-    let alive = true;
-    const timer = window.setInterval(() => {
-      void api<{ state: string }>(`/jobs/${encodeURIComponent(jobId)}`)
-        .then(async (status) => {
-          if (!alive || ["queued", "running"].includes(status.state)) return;
-          setJobId("");
-          if (plan) {
-            const current = await api<Plan>(
-              `/publication/sidecars/plans/${encodeURIComponent(plan.id)}`,
-            );
-            if (alive) setPlan(current);
-          }
-          if (alive) await listing();
-        })
-        .catch((err) => {
-          if (alive) {
-            setError(messageFor(err));
-            setJobId("");
-          }
+  useForegroundRefresh(
+    async (signal) => {
+      try {
+        const status = await api<{ state: string }>(`/jobs/${encodeURIComponent(jobId)}`, {
+          signal,
         });
-    }, 1500);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [jobId, plan?.id]);
+        if (signal.aborted || isActiveJob(status)) return;
+        if (plan) {
+          const current = await api<Plan>(
+            `/publication/sidecars/plans/${encodeURIComponent(plan.id)}`,
+            { signal },
+          );
+          if (!signal.aborted) setPlan(current);
+        }
+        if (!signal.aborted) await listing(signal);
+        if (!signal.aborted) setJobId("");
+      } catch (problem) {
+        if (!signal.aborted) {
+          setError(messageFor(problem));
+          setJobId("");
+        }
+        throw problem;
+      }
+    },
+    `${jobId}/${plan?.id || ""}`,
+    () => true,
+    !!jobId,
+  );
   async function preview() {
     const generation = ++serial.current;
     setBusy(true);

@@ -2,7 +2,7 @@
 
 import asyncio
 import base64
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -31,7 +31,7 @@ from .lyrics_document import DocumentEdit as LyricsDocumentEdit
 from .telemetry import log
 from . import webhooks,provider_attempts
 from .config import Settings
-from . import publication, publication_signal, worker_liveness
+from . import publication, publication_signal, streaming, worker_liveness
 from . import retention, export_leases
 from . import album_gain_policy, api_facades, audit_status, recording_review, input_readiness, automation, catalog_sources
 
@@ -742,26 +742,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise security.error(422, "invalid_event_id", "Неверный идентификатор события")
         async def stream():
             nonlocal cursor
-            heartbeat = time.monotonic()
-            yield "retry: 2000\n: connected\n\n"
-            while not await request.is_disconnected():
-                try:
-                    await asyncio.to_thread(security.require_session, request, settings)
-                except HTTPException:
-                    break
-                row = await asyncio.to_thread(db.fetchone, settings.db_path, "SELECT * FROM jobs WHERE id=?", (job_id,))
-                if not row:
-                    break
-                activity = await asyncio.to_thread(job_activity.snapshot, settings, row, 100, cursor)
-                if activity["resync_required"]:
-                    yield f"id: {activity['cursor']}\nevent: resync_required\ndata: {{}}\n\n"
-                for event in activity["events"]:
-                    yield f"id: {event['id']}\nevent: job_activity\ndata: {db.encode(event)}\n\n"
-                cursor = activity["cursor"]
-                if not activity["events"] and time.monotonic() - heartbeat >= 15:
-                    yield f"id: {cursor}\n: keepalive\n\n"
-                    heartbeat = time.monotonic()
-                await asyncio.sleep(0.1 if activity["has_more"] else 2)
+            prior = None
+            async with aclosing(streaming.changes(request, settings)) as changes:
+                yield ": connected\n\n"
+                async for _ in changes:
+                    while True:
+                        activity = await asyncio.to_thread(job_activity.stream_changes, settings, job_id, cursor)
+                        if activity is None:
+                            return
+                        if activity["resync_required"]:
+                            yield f"id: {activity['cursor']}\nevent: resync_required\ndata: {{}}\n\n"
+                        for event in activity["events"]:
+                            yield f"id: {event['id']}\nevent: job_activity\ndata: {db.encode(event)}\n\n"
+                        cursor = activity["cursor"]
+                        if prior is not None and prior != activity["job"] and not activity["events"]:
+                            yield f"id: {cursor}\nevent: state_changed\ndata: {{}}\n\n"
+                        prior = activity["job"]
+                        if not activity["has_more"]:
+                            break
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no", "Cache-Control": "private, no-store"})
 
     @app.post("/api/jobs", status_code=202)
@@ -1325,7 +1323,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await source_selection(request,track_id,False)
 
     @app.get("/api/events")
-    async def events(request: Request):
+    async def events(request: Request, live: bool = False):
         await asyncio.to_thread(security.require_session, request, settings)
         try:
             after = max(0, int(request.headers.get("last-event-id", "0")))
@@ -1333,22 +1331,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise security.error(422, "invalid_event_id", "Неверный идентификатор события")
         async def stream():
             nonlocal after
-            while not await request.is_disconnected():
-                try:await asyncio.to_thread(security.require_session,request,settings)
-                except HTTPException:break
-                boundary = await asyncio.to_thread(db.fetchone, settings.db_path, "SELECT MIN(id) AS first,MAX(id) AS last FROM events")
-                if after and boundary["first"] and after < boundary["first"]-1:
-                    after = boundary["last"] or 0
-                    yield f"id: {after}\nevent: resync_required\ndata: {{}}\n\n"
-                rows = await asyncio.to_thread(db.fetchall, settings.db_path, "SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100", (after,))
-                for row in rows:
-                    after = row["id"]
-                    yield f"id: {row['id']}\nevent: {row['kind']}\ndata: {row['payload']}\n\n"
-                if not rows:
-                    yield ": keepalive\n\n"
-                # Drain replay batches promptly, then poll at a bounded rate.
-                # A fixed two-second wait made ordinary progress visibly lag.
-                await asyncio.sleep(0 if len(rows) == 100 else .5)
+            async with aclosing(streaming.changes(request, settings)) as changes:
+                first = True
+                async for _ in changes:
+                    if live:
+                        yield ": connected\n\n" if first else "event: state_changed\ndata: {}\n\n"
+                        first = False
+                        continue
+                    if first:
+                        yield ": connected\n\n"
+                        first = False
+                    boundary = await asyncio.to_thread(db.fetchone, settings.db_path, "SELECT MIN(id) AS first,MAX(id) AS last FROM events")
+                    if after and boundary["first"] and after < boundary["first"]-1:
+                        after = boundary["last"] or 0
+                        yield f"id: {after}\nevent: resync_required\ndata: {{}}\n\n"
+                    while True:
+                        rows = await asyncio.to_thread(db.fetchall, settings.db_path, "SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100", (after,))
+                        for row in rows:
+                            after = row["id"]
+                            yield f"id: {row['id']}\nevent: {row['kind']}\ndata: {row['payload']}\n\n"
+                        if len(rows) < 100:
+                            break
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no", "Cache-Control": "private, no-store"})
 
     @app.get("/api/openapi.json")

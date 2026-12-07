@@ -9,11 +9,5 @@ export type WebhookObservation = {
 export function needsWebhookUpdates(status: WebhookObservation | null): boolean {
   if (!status) return false;
   if ((status.counts.in_flight || 0) > 0) return true;
-  return (
-    status.enabled &&
-    status.configured &&
-    !status.paused &&
-    !status.recovery_suspended &&
-    (status.counts.pending || 0) > 0
-  );
+  return status.enabled && status.configured && !status.paused && !status.recovery_suspended;
 }

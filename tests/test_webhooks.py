@@ -37,6 +37,41 @@ def finish(cfg,identity='job-one',state='succeeded'):
 def row(cfg):return db.fetchone(cfg.db_path,'SELECT * FROM webhook_outbox ORDER BY event_id LIMIT 1')
 
 
+def test_sender_parks_empty_outbox_and_wakes_on_commit(settings, monkeypatch):
+    cfg = config(settings)
+    claims = []
+    original = webhooks.claim
+
+    def track_claim(*args, **kwargs):
+        claims.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(webhooks, 'claim', track_claim)
+
+    async def scenario():
+        sent = asyncio.Event()
+
+        async def handle(_request):
+            sent.set()
+            return httpx.Response(204)
+
+        sender = webhooks.Sender(cfg, transport=httpx.MockTransport(handle), resolver=lambda *_: '8.8.8.8')
+        stop = asyncio.Event()
+        task = asyncio.create_task(sender.run(stop))
+        try:
+            await asyncio.sleep(.05)
+            assert not claims
+            create(cfg)
+            finish(cfg)
+            await asyncio.wait_for(sent.wait(), 2)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 2)
+        assert len(claims) == 1 and row(cfg)['state'] == 'delivered'
+
+    asyncio.run(scenario())
+
+
 def test_outbox_result_and_event_are_atomic_and_payload_is_allowlisted(settings):
     cfg=config(settings);create(cfg)
     with pytest.raises(RuntimeError):

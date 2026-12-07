@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { FolderCheck, RefreshCw } from "lucide-react";
-import { api, messageFor } from "./api";
+import { ApiError, api, messageFor } from "./api";
+import { useForegroundRefresh } from "./foregroundActivity";
 
 import type { Job } from "./types";
 import { isActiveJob, jobStates } from "./jobs";
@@ -41,48 +42,46 @@ export function DeliveryPanel({
   const admission = useRef(false);
   const fetchSeq = useRef(0),
     snapshotKey = useRef("");
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function follow() {
+  const [followError, setFollowError] = useState("");
+  const refreshExportJob = useForegroundRefresh(
+    async (signal) => {
       try {
         let identity = sessionStorage.getItem("phonoteka-export-job");
         if (!identity) {
           const list = await api<{ items: Job[] }>(
             "/jobs?active_only=true&kind=export_ready&page_size=1",
-            { signal: controller.signal },
+            { signal },
           );
           identity = list.items[0]?.id || null;
         }
-        if (!identity || controller.signal.aborted) return;
+        if (signal.aborted) return;
+        setFollowError("");
+        if (!identity) return;
         const latest = await api<ExportJob>("/jobs/" + encodeURIComponent(identity), {
-          signal: controller.signal,
+          signal,
         });
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         setJob(latest);
         sessionStorage.setItem("phonoteka-export-job", latest.id);
-        if (isActiveJob(latest)) {
-          timer = setTimeout(follow, 1600);
-          return;
-        }
         if (latest.state === "succeeded") {
           const id = latest.results?.find((r) => typeof r.export_id === "string")?.export_id;
           setFinished(typeof id === "string" ? id : "");
-          await load();
+          await load(signal);
         }
       } catch (e) {
-        if (!controller.signal.aborted) {
-          setError(messageFor(e));
-          timer = setTimeout(follow, 4500);
+        if (!signal.aborted) {
+          if (e instanceof ApiError && e.status === 404) {
+            sessionStorage.removeItem("phonoteka-export-job");
+            setJob(null);
+          }
+          setFollowError(messageFor(e));
         }
+        throw e;
       }
-    }
-    void follow();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [watch]);
+    },
+    watch,
+    () => !!job && isActiveJob(job) && !followError,
+  );
   async function startExport() {
     if (admission.current || (job && isActiveJob(job))) return;
     admission.current = true;
@@ -108,11 +107,11 @@ export function DeliveryPanel({
     [checksums, setChecksums] = useState<Record<string, string>>({});
   const [checked, setChecked] = useState(false),
     [saving, setSaving] = useState(false);
-  async function load() {
+  async function load(signal?: AbortSignal) {
     try {
       const seq = ++fetchSeq.current;
-      const data = await api<Status>("/exports/latest");
-      if (seq !== fetchSeq.current) return;
+      const data = await api<Status>("/exports/latest", { signal });
+      if (signal?.aborted || seq !== fetchSeq.current) return;
       const id = data.export?.id || "";
       if (snapshotKey.current !== id) {
         snapshotKey.current = id;
@@ -122,7 +121,7 @@ export function DeliveryPanel({
       setStatus(data);
       setError("");
     } catch (problem) {
-      setError(messageFor(problem));
+      if (!signal?.aborted) setError(messageFor(problem));
     }
   }
   useEffect(() => {
@@ -197,11 +196,19 @@ export function DeliveryPanel({
         <button
           className="icon-button"
           aria-label="Обновить результат экспорта"
-          onClick={() => void load()}
+          onClick={() => {
+            void load();
+            refreshExportJob();
+          }}
         >
           <RefreshCw size={18} />
         </button>
       </div>
+      {followError && (
+        <p className="warning-text" role="alert">
+          {followError}
+        </p>
+      )}
       {status && status.ready_count === 0 && (
         <div>
           <p>

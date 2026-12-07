@@ -349,6 +349,7 @@ class BoundedProcessor(SpanProcessor):
         self.endpoint, self.session = endpoint, session
         self.queue = deque(); self.bytes = 0
         self.lock = threading.Condition(); self.sending = False; self.stopping = False
+        self.flush_deadline = None
         self.accepted = self.exported = self.dropped = self.failed = self.partial = 0
         self.last_failure = None
         self.thread = threading.Thread(target=self._run, daemon=True, name='otlp-export')
@@ -363,8 +364,10 @@ class BoundedProcessor(SpanProcessor):
         with self.lock:
             if self.stopping or len(self.queue) >= 2048 or self.bytes + 8192 > 8*1024*1024:
                 self.dropped += 1; return
+            if not self.queue:
+                self.flush_deadline = time.monotonic() + 1
             self.queue.append(span); self.bytes += 8192; self.accepted += 1
-            if len(self.queue) == 128: self.lock.notify()
+            if len(self.queue) in (1, 128): self.lock.notify_all()
 
     def _send(self, data, count):
         try:
@@ -385,13 +388,24 @@ class BoundedProcessor(SpanProcessor):
         _background_cpu_priority()
         while True:
             with self.lock:
-                if not self.stopping and len(self.queue) < 128: self.lock.wait(timeout=1)
-                if self.stopping and not self.queue: return
+                while not self.stopping:
+                    if not self.queue:
+                        self.lock.wait()
+                        continue
+                    if len(self.queue) >= 128:
+                        break
+                    remaining = self.flush_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.lock.wait(remaining)
+                if not self.queue:
+                    return
                 batch = []
                 while self.queue and len(batch) < 128:
                     batch.append(self.queue.popleft()); self.bytes -= 8192
-                self.sending = bool(batch)
-            if not batch: continue
+                if not self.queue:
+                    self.flush_deadline = None
+                self.sending = True
             try:
                 chunks = []; size = count = 0
                 try:
@@ -412,7 +426,9 @@ class BoundedProcessor(SpanProcessor):
     def force_flush(self, timeout_millis=2000):
         deadline = time.monotonic()+min(timeout_millis, 2000)/1000
         with self.lock:
-            self.lock.notify_all()
+            if self.queue:
+                self.flush_deadline = 0
+                self.lock.notify_all()
             while self.queue or self.sending:
                 remaining = deadline-time.monotonic()
                 if remaining <= 0: return False

@@ -54,7 +54,7 @@ export function ProcessingStages({ activity }: { activity: JobActivity }) {
     setClock({ received: now, now });
   }, [activity]);
   useEffect(() => {
-    if (!needsLiveJobUpdates(activity.job)) return;
+    if (activity.job.state !== "running" || !needsLiveJobUpdates(activity.job)) return;
     let timer: ReturnType<typeof setInterval> | undefined;
     function visible() {
       clearInterval(timer);

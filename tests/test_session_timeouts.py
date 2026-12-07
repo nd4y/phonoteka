@@ -4,9 +4,7 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
-from starlette.requests import Request
-
-from phonoteka import db, security
+from phonoteka import db, db_watch, security, streaming
 from phonoteka.app import create_app
 from phonoteka.config import Settings
 from test_backend import settings, authenticated
@@ -104,19 +102,20 @@ def test_event_stream_revalidation_does_not_renew_idle(settings, clock, monkeypa
         start = clock[0]
         calls = []
 
-        async def disconnected(_request):
-            calls.append(True)
-            if len(calls) == 2:
-                assert activity_rows(cfg) == before
-            clock[0] = start + 30 * len(calls)
-            return len(calls) > 2
+        async def wait_for_deadline(_watch, timeout=None):
+            calls.append(timeout)
+            assert activity_rows(cfg) == before
+            clock[0] = start + 61
+            return False
 
-        monkeypatch.setattr(Request, 'is_disconnected', disconnected)
+        monkeypatch.setattr(streaming, 'time', SimpleNamespace(time=lambda: clock[0]))
+        monkeypatch.setattr(db_watch.Watch, 'wait', wait_for_deadline)
         response = client.get('/api/jobs/' + queued.json()['id'] + '/events')
         assert response.status_code == 200 and ': connected' in response.text
-        assert len(calls) == 2  # The stream closes at expiry, before disconnect.
-        assert activity_rows(cfg) == []
+        assert calls == [60]  # The stream closes at expiry.
+        assert activity_rows(cfg) == before
         assert client.get('/api/tracks').status_code == 401
+        assert activity_rows(cfg) == []
 
 
 def test_activity_cannot_extend_absolute_deadline(settings, clock):

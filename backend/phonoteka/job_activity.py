@@ -98,6 +98,43 @@ def event_rows(conn, job_ids):
     return [{**dict(row), "data": _object(row["payload"])} for row in reversed(rows)]
 
 
+def stream_changes(settings, job_id, after, limit=100):
+    """Replay only the requested event slice and its referenced track details."""
+    with db.connect(settings.db_path) as conn:
+        conn.execute("BEGIN")
+        job = conn.execute(
+            "SELECT id,kind,state,stage,total,completed,failed,cancel_requested,updated_at FROM jobs WHERE id=?",
+            (job_id,)).fetchone()
+        if job is None:
+            return None
+        first, last = conn.execute("SELECT MIN(id),MAX(id) FROM events").fetchone()
+        last = last or 0
+        reset = bool(after and ((first and after < first - 1) or after > last))
+        recent = not after or reset
+        kinds = ",".join("?" for _ in EVENT_KINDS)
+        order = "DESC" if recent else "ASC"
+        rows = conn.execute(
+            f"SELECT id,kind,payload,created_at FROM events WHERE id>? AND kind IN ({kinds}) "
+            "AND json_valid(payload) AND json_extract(payload,'$.job_id')=? "
+            f"ORDER BY id {order} LIMIT ?",
+            (0 if recent else after, *sorted(EVENT_KINDS), job_id, limit if recent else limit + 1),
+        ).fetchall()
+        more = len(rows) > limit
+        selected = reversed(rows) if recent else rows[:limit]
+        events = [{**dict(row), "data": _object(row["payload"])} for row in selected]
+        keys = {event["data"].get("track_id") for event in events if isinstance(event["data"].get("track_id"), str)}
+        tracks, results = {}, {}
+        if keys:
+            placeholders = ",".join("?" for _ in keys)
+            tracks = {r["id"]: r for r in conn.execute(
+                f"SELECT id,relative_path FROM tracks WHERE id IN ({placeholders})", tuple(keys))}
+            results = {r["item_key"]: _object(r["result"]) for r in conn.execute(
+                f"SELECT item_key,result FROM job_items WHERE job_id=? AND item_key IN ({placeholders})",
+                (job_id, *keys))}
+    return {"job": dict(job), "events": [safe_event(event, job, tracks, results) for event in events],
+            "cursor": events[-1]["id"] if more else last, "has_more": more, "resync_required": reset}
+
+
 def estimate(row, events, now=None):
     """Estimate the remaining attempts from this uninterrupted execution segment.
 

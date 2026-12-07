@@ -8,7 +8,7 @@ import argparse
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, AsyncExitStack
 import json
 import logging
 import os
@@ -22,7 +22,7 @@ import uuid
 from contextvars import copy_context
 
 from . import work_folders, db, media, cue, cue_export, inference_client, intake, recognition, loudness, scheduling, exports, youtube, field_policy, provider_policy, provider_attempts, input_readiness, automation, recording_review, processing_activity, scan_inventory
-from . import publication_signal, worker_liveness
+from . import publication_signal, worker_liveness, db_watch
 from .providers import Providers, ProviderError
 from .enrichment_gaps import can_search_album, matches_music_gap
 from .config import Settings
@@ -129,8 +129,12 @@ class Worker:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.pool = ThreadPoolExecutor(max_workers=settings.io_threads, thread_name_prefix="music-io")
-        self.stopping = False
-        self.state = "starting"
+        self._stopping = False
+        self._state = "starting"
+        self.loop = None
+        self.activity_changed = asyncio.Event()
+        self.stop_requested = asyncio.Event()
+        self.runtime_liveness = False
         self.providers = None
         self.inference_task = None
         self.normal_task = None
@@ -138,6 +142,8 @@ class Worker:
         self.item_started = {}
         self.activity_generation = str(uuid.uuid4())
         self.authorization_cursor = ''
+        self.authorization_more = False
+        self.maintenance_policy = None
         self.idle_probe_lock = threading.Lock()
         self.idle_probe = None
         self.heartbeat_lock = threading.Lock()
@@ -148,6 +154,41 @@ class Worker:
         # Storage/scheduler guards already restrict this domain to one Worker.
         self.album_gain_mutation_lock = threading.RLock()
 
+    def _notify(self, event):
+        if self.loop is not None and self.loop.is_running():
+            self.loop.call_soon_threadsafe(event.set)
+        else:
+            event.set()
+
+    @property
+    def stopping(self):
+        return self._stopping
+
+    @stopping.setter
+    def stopping(self, value):
+        self._stopping = bool(value)
+        if value:
+            self._notify(self.stop_requested)
+            self._notify(self.activity_changed)
+
+    @property
+    def state(self):
+        return self._state
+
+    @state.setter
+    def state(self, value):
+        self._state = value
+        self._notify(self.activity_changed)
+
+    def active_lanes(self):
+        return [task for task in (self.normal_task, self.inference_task) if task and not task.done()]
+
+    def liveness_snapshot(self):
+        return {"at": time.time(), "last_seen": db.utcnow(), "state": self.state,
+                "instance_id": self.settings.instance_id, "activity_generation": self.activity_generation,
+                "read_only": not self.settings.writable, "file_workers": self.settings.file_workers,
+                "io_threads": self.settings.io_threads}
+
     async def io(self, fn, *args, **kwargs):
         loop = asyncio.get_running_loop()
         copied = copy_context()
@@ -157,13 +198,11 @@ class Worker:
         with self.heartbeat_lock:
             now = time.monotonic()
             if (self.state == self.heartbeat_state == 'idle' and self.heartbeat_at is not None
-                    and not any(task and not task.done() for task in (self.normal_task, self.inference_task))
-                    and now - self.heartbeat_at < IDLE_HEARTBEAT_SECONDS):
+                    and not self.active_lanes()
+                    and (self.runtime_liveness or now - self.heartbeat_at < IDLE_HEARTBEAT_SECONDS)):
                 return
             state = self.state
-            worker_liveness.write(self.settings.db_path, {"at": time.time(), "last_seen": db.utcnow(), "state": state,
-                            "instance_id": self.settings.instance_id, "activity_generation": self.activity_generation, "read_only": not self.settings.writable,
-                            "file_workers": self.settings.file_workers, "io_threads": self.settings.io_threads})
+            worker_liveness.write(self.settings.db_path, self.liveness_snapshot())
             self.heartbeat_state, self.heartbeat_at = state, now
 
     def idle_rows(self, sql, params=()):
@@ -203,8 +242,37 @@ class Worker:
     def scheduling_due(self):
         return bool(self.idle_rows('SELECT 1 FROM worker_background_status WHERE active=1 LIMIT 1'))
 
+    def maintenance_requested(self):
+        """Dirty receipts represent committed work; elapsed TTL alone does not.
+
+        The cleanup queue is invalidated to zero by payload/policy changes. A
+        future due value may expire while idle, but is serviced only by another
+        relevant event or the next owner-enabled schedule run.
+        """
+        policy = tuple(self.idle_rows("SELECT key,value FROM settings WHERE key LIKE 'provider_usage:%' ORDER BY key"))
+        changed = self.maintenance_policy is not None and policy != self.maintenance_policy
+        self.maintenance_policy = policy
+        cleanup = changed or bool(self.idle_rows('SELECT 1 FROM policy_cleanup WHERE due=0 LIMIT 1'))
+        attempts = bool(self.idle_rows('SELECT 1 FROM attempt_sweep_schedule WHERE singleton=1 AND due=0'))
+        return cleanup, attempts
+
+    def next_job_deadline(self):
+        busy = bool(self.inference_task and not self.inference_task.done())
+        ordinary_busy = bool(self.normal_task and not self.normal_task.done())
+        now = time.time()
+        retry = self.idle_rows("""SELECT MIN(COALESCE(json_extract(s.public_payload,'$.retry_at'),0))
+            FROM jobs j JOIN job_status s ON s.job_id=j.id WHERE j.state='queued' AND j.cancel_requested=0
+            AND (?=0 OR j.kind NOT IN ('transcribe','align'))
+            AND (?=0 OR j.kind IN ('transcribe','align'))""", (int(busy),int(ordinary_busy)))[0][0]
+        # Expiry is a clock of an already admitted job, not periodic cleanup.
+        expiry = self.idle_rows("""SELECT MIN(t.expires) FROM jobs j JOIN api_tokens t
+            ON t.id=json_extract(j.payload,'$.auth_token_id') WHERE j.state IN ('queued','paused') AND j.cancel_requested=0""")[0][0]
+        values = [value for value in (retry, expiry) if value is not None]
+        return max(now,min(values)) if values else None
+
     async def heartbeats(self):
         while not self.stopping:
+            self.activity_changed.clear()
             delay = 3
             try:
                 await asyncio.to_thread(self.heartbeat)
@@ -213,14 +281,20 @@ class Worker:
                     raise
                 log('worker_database_busy', logging.WARNING, operation='heartbeat')
                 delay = DB_BUSY_RETRY_SECONDS
-            await asyncio.sleep(delay)
+            else:
+                if self.runtime_liveness and self.state == 'idle' and not self.active_lanes():
+                    delay = None
+            try:
+                await asyncio.wait_for(self.activity_changed.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
 
     def claim_job(self):
+        self.authorization_more = False
         if self.stopping:return None
         # A covering state-index lookup must precede the writer transaction and
-        # its authorization/payload scans. A newly committed job is visible at
-        # the next unchanged 0.5s poll; paused and future-retry jobs still take
-        # the original atomic authorization/claim path.
+        # its authorization/payload scans. Commit notifications wake admission;
+        # paused and future-retry jobs retain the atomic authorization path.
         if not self.idle_rows("SELECT 1 FROM jobs WHERE state IN ('queued','paused') LIMIT 1"):
             return None
         if self.stopping:return None
@@ -236,6 +310,9 @@ class Worker:
                 self.authorization_cursor=control['id']
                 reason=automation.grant_reason(conn,control)
                 if reason:automation.wait_for_authorization(conn,control['id'],reason)
+            self.authorization_more = len(rows)==64 and bool(conn.execute(
+                "SELECT 1 FROM jobs WHERE state IN ('queued','paused') AND id>? LIMIT 1",
+                (self.authorization_cursor,)).fetchone())
             busy = bool(self.inference_task and not self.inference_task.done())
             ordinary_busy = bool(self.normal_task and not self.normal_task.done())
             # A fatal mutation may finish while this threaded claim is waiting.
@@ -1537,6 +1614,7 @@ class Worker:
             token.__exit__(None,None,None)
 
     async def run(self, once=False):
+        self.loop = asyncio.get_running_loop()
         self.settings.validate()
         db.initialize(self.settings.db_path, settings=self.settings)
         with ExitStack() as stack:
@@ -1544,84 +1622,116 @@ class Worker:
             verify_storage(self.settings)
             if self.settings.writable:
                 stack.enter_context(media.writer_guard(self.settings.storage_guard_dir, self.settings.instance_id))
-            # Keep WAL/SHM alive between short polls without holding a read
+            # Keep WAL/SHM alive between events without holding a read
             # transaction. Close/checkpoint before releasing the storage guards.
             stack.enter_context(db.connect(self.settings.db_path))
             publication_signal.initialize()
-            await self.io(self.recover_jobs)
-            self.state = "idle"
-            await asyncio.to_thread(self.heartbeat)
-            heartbeat_task = asyncio.create_task(self.heartbeats())
-            next_schedule=next_cleanup=0
-            try:
-                while not self.stopping:
-                    if heartbeat_task.done():
-                        # A schema/I/O error must remain visible, rather than
-                        # silently losing the heartbeat task permanently.
-                        heartbeat_task.result()
-                    try:
-                        if time.monotonic()>=next_cleanup:
-                            cleaned = (await self.io(provider_policy.cleanup_batch,self.settings)
-                                       if await asyncio.to_thread(self.cleanup_due) else {'pending':False})
-                            next_cleanup=time.monotonic()+(.5 if cleaned['pending'] else 30)
-                        if time.monotonic()>=next_schedule:
-                            from . import provider_attempts
-                            if await asyncio.to_thread(self.attempts_due):
-                                await self.io(provider_attempts.recover_stale,self.settings)
-                            if await asyncio.to_thread(self.scheduling_due):
-                                await self.io(scheduling.tick,self.settings)
-                            next_schedule=time.monotonic()+30
-                        # SQLite's busy_timeout can wait 15s. Keep this wait off
-                        # both the event loop and the bounded media I/O pool.
-                        job = await asyncio.to_thread(self.claim_job)
-                    except sqlite3.OperationalError as exc:
-                        if not sqlite_busy(exc):
-                            raise
-                        # The transaction context rolled back and closed its
-                        # connection. Retry a fresh poll after a bounded await;
-                        # never acknowledge or restart a partially claimed job.
-                        log('worker_database_busy', logging.WARNING, operation='scheduler')
-                        await asyncio.sleep(DB_BUSY_RETRY_SECONDS)
-                        continue
-                    if job:
-                        task=asyncio.create_task(self.background_job(job))
-                        if job['kind'] in {'transcribe','align'}: self.inference_task=task
-                        else: self.normal_task=task
-                        continue
-                    pending=[task for task in (self.normal_task,self.inference_task) if task and not task.done()]
-                    if once and not pending:
-                        # A lane can finish while the threaded claim still
-                        # observes it busy. Poll again without those completed
-                        # lane handles before declaring the eligible queue empty.
-                        if self.normal_task is not None or self.inference_task is not None:
-                            self.normal_task = self.inference_task = None
-                            continue
-                        break
-                    # Poll claims while either lane runs, so a newly queued ASR
-                    # can start during a long metadata batch (and vice versa).
-                    if pending:
-                        await asyncio.wait(pending,timeout=.1 if once else .5,return_when=asyncio.FIRST_COMPLETED)
-                    else: await asyncio.sleep(.5)
-            finally:
-                self.stopping = True
-                for task in (self.normal_task,self.inference_task):
-                    if task and not task.done():
-                        try: await asyncio.wait_for(task,timeout=20)
-                        except (asyncio.TimeoutError,asyncio.CancelledError): pass
-                heartbeat_task.cancel()
-                self.state = "stopped"
-                # This must precede every fallible database/logging operation.
-                # Cancelled asyncio futures can still have live executor writes;
-                # drain synchronously while both scheduler/storage guards remain
-                # held, with no await/cancellation point before completion.
-                self.pool.shutdown(wait=True, cancel_futures=True)
-                self.close_idle_probe()
-                if self.providers is not None:
-                    await self.providers.close()
+            async with AsyncExitStack() as async_stack:
+                # Subscribe before the startup scan: a commit during recovery
+                # must remain pending until the first admission pass completes.
+                watch = await async_stack.enter_async_context(db_watch.Watch(self.settings.db_path))
+                heartbeat_task = None
                 try:
-                    self.heartbeat()
-                except Exception:
-                    LOG.warning('Could not persist the final worker heartbeat',exc_info=True,extra={'event':'heartbeat_persist_failed'})
+                    await self.io(self.recover_jobs)
+                    if await asyncio.to_thread(self.attempts_due):
+                        await self.io(provider_attempts.recover_stale,self.settings)
+                    liveness = await async_stack.enter_async_context(worker_liveness.Server(self.liveness_snapshot))
+                    self.runtime_liveness = liveness.enabled
+                    self.state = "idle"
+                    await asyncio.to_thread(self.heartbeat)
+                    heartbeat_task = asyncio.create_task(self.heartbeats())
+                    maintenance_pending = False
+                    while not self.stopping:
+                        if heartbeat_task.done():
+                            heartbeat_task.result()
+                        for name in ('normal_task','inference_task'):
+                            task = getattr(self,name)
+                            if task is not None and task.done():
+                                task.result()
+                                setattr(self,name,None)
+                        try:
+                            cleanup, attempts = await asyncio.to_thread(self.maintenance_requested)
+                            started = False
+                            if await asyncio.to_thread(self.scheduling_due):
+                                started = await self.io(scheduling.tick,self.settings)
+                            if attempts or (started and await asyncio.to_thread(self.attempts_due)):
+                                await self.io(provider_attempts.recover_stale,self.settings)
+                            if maintenance_pending or cleanup or (started and await asyncio.to_thread(self.cleanup_due)):
+                                cleaned = await self.io(provider_policy.cleanup_batch,self.settings)
+                                maintenance_pending = cleaned['pending']
+                            # SQLite's busy_timeout can wait 15s. Keep this wait
+                            # off both the event loop and bounded media I/O pool.
+                            job = await asyncio.to_thread(self.claim_job)
+                            deadline = None
+                            if not job:
+                                times = await asyncio.gather(
+                                    asyncio.to_thread(self.next_job_deadline),
+                                    asyncio.to_thread(scheduling.next_deadline,self.settings))
+                                values = [value for value in times if value is not None]
+                                deadline = min(values) if values else None
+                        except sqlite3.OperationalError as exc:
+                            if not sqlite_busy(exc):
+                                raise
+                            # Retry only actual contention, never a quiet queue.
+                            log('worker_database_busy', logging.WARNING, operation='scheduler')
+                            self.authorization_cursor = ''
+                            try:
+                                await asyncio.wait_for(self.stop_requested.wait(),DB_BUSY_RETRY_SECONDS)
+                            except asyncio.TimeoutError:
+                                pass
+                            continue
+                        if job:
+                            task=asyncio.create_task(self.background_job(job))
+                            if job['kind'] in {'transcribe','align'}: self.inference_task=task
+                            else: self.normal_task=task
+                            continue
+                        # A lane may finish while the threaded claim samples it
+                        # busy. Recheck once before parking or --once completion.
+                        if any(task is not None and task.done() for task in (self.normal_task,self.inference_task)):
+                            continue
+                        if maintenance_pending or self.authorization_more:
+                            continue
+                        pending = self.active_lanes()
+                        if once and not pending:
+                            break
+                        timeout = max(0,deadline-time.time()) if deadline is not None else None
+                        wake = asyncio.create_task(watch.wait(timeout=timeout))
+                        stop = asyncio.create_task(self.stop_requested.wait())
+                        try:
+                            done,_ = await asyncio.wait([wake,stop,heartbeat_task,*pending],return_when=asyncio.FIRST_COMPLETED)
+                            for task in done:
+                                task.result()
+                            # Each new event/deadline validates every waiting
+                            # grant, even when new IDs sort after the previous
+                            # pass. Internal bounded batches keep their cursor.
+                            self.authorization_cursor = ''
+                        finally:
+                            for task in (wake,stop):
+                                if not task.done():task.cancel()
+                            await asyncio.gather(wake,stop,return_exceptions=True)
+                finally:
+                    self.stopping = True
+                    try:
+                        for task in (self.normal_task,self.inference_task):
+                            if task and not task.done():
+                                try: await asyncio.wait_for(task,timeout=20)
+                                except (asyncio.TimeoutError,asyncio.CancelledError): pass
+                    finally:
+                        if heartbeat_task is not None:heartbeat_task.cancel()
+                        self.state = "stopped"
+                        # Drain even if a lane or heartbeat raises on shutdown.
+                        # Executor writes can outlive a cancelled asyncio future;
+                        # no await may release either guard before this returns.
+                        self.pool.shutdown(wait=True, cancel_futures=True)
+                        self.close_idle_probe()
+                        if heartbeat_task is not None:
+                            await asyncio.gather(heartbeat_task,return_exceptions=True)
+                        try:
+                            self.heartbeat()
+                        except Exception:
+                            LOG.warning('Could not persist the final worker heartbeat',exc_info=True,extra={'event':'heartbeat_persist_failed'})
+                        if self.providers is not None:
+                            await self.providers.close()
 
 
 def main():

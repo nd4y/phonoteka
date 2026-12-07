@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { api, messageFor, requestId } from "./api";
+import { useForegroundRefresh } from "./foregroundActivity";
 
 const groups = {
   timing: "Таймкоды",
@@ -80,29 +81,24 @@ export function CollectionEvidence({ id }: { id: string }) {
   const [receipt, setReceipt] = useState("");
   const applyKeys = useRef(new Map<string, string>());
   const base = "/preparation/" + encodeURIComponent(id) + "/evidence";
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = async () => {
+  useForegroundRefresh(
+    async (signal) => {
       try {
         const next = await api<Report>(base + "?group=" + group + "&offset=" + offset, {
-          signal: controller.signal,
+          signal,
         });
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         setReport(next);
         setPage(base + "/" + group + "/" + offset);
         setError("");
-        if (["running", "queued"].includes(next.state)) timer = setTimeout(() => void read(), 5000);
       } catch (e) {
-        if (!controller.signal.aborted) setError(messageFor(e));
+        if (!signal.aborted) setError(messageFor(e));
+        throw e;
       }
-    };
-    void read();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [base, group, offset, cycle]);
+    },
+    `${base}/${group}/${offset}/${cycle}`,
+    () => !!report && ["running", "queued"].includes(report.state) && !error,
+  );
   async function act(action: "check" | "cover" | "retry" = "check") {
     setBusy(true);
     setError("");

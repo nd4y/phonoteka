@@ -52,6 +52,8 @@ def tick(settings,now=None):
     with db.transaction(settings.db_path) as conn:
         row=conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
         state=json.loads(row['value']) if row else {}
+        previous=db.encode(state)
+        started=False
         if not state.get('enabled'):return
         epoch=int(conn.execute("SELECT value FROM settings WHERE key='auth_epoch'").fetchone()[0])
         if state.get('auth_epoch')!=epoch:
@@ -61,6 +63,7 @@ def tick(settings,now=None):
         if not state.get('remaining'):
             if state.get('next_run',now)>now:return
             state['remaining']=list(state['steps']);state['last_run']=now
+            started=True
         kind=state['remaining'].pop(0);items=[];waiting_inputs=0
         enabled=kind not in {'analyze','recognize'} or (settings.external_metadata if kind=='analyze' else settings.external_fingerprints)
         if kind!='scan' and enabled:
@@ -82,8 +85,9 @@ def tick(settings,now=None):
             if not can_accept(conn):
                 state['remaining'].insert(0,kind)
                 state['waiting_reason']='webhook_queue_full'
-                conn.execute("UPDATE settings SET value=? WHERE key='schedule'",(db.encode(state),))
-                return
+                if db.encode(state)!=previous:
+                    conn.execute("UPDATE settings SET value=? WHERE key='schedule'",(db.encode(state),))
+                return started
             if not waiting_inputs:state.pop('waiting_reason',None)
             identity=str(uuid.uuid4());stamp=db.utcnow()
             payload={'items':items,'params':{},'trigger':'schedule'}
@@ -92,3 +96,35 @@ def tick(settings,now=None):
             state['last_job_id']=identity
         if not state['remaining']:state['next_run']=now+state['interval_minutes']*60
         conn.execute("UPDATE settings SET value=? WHERE key='schedule'",(db.encode(state),))
+        return started
+
+
+def next_deadline(settings,now=None):
+    """Only clocks belonging to an enabled schedule or an explicit active run.
+
+    Waiting jobs and full webhook queues advance on committed events. Cache TTL
+    and provider-ledger retention deliberately do not create worker timers.
+    """
+    now=time.time() if now is None else now
+    with db.connect(settings.db_path) as conn:
+        recovery=conn.execute("SELECT value FROM settings WHERE key='recovery_required'").fetchone()
+        if recovery and recovery[0]=='true':return None
+        deadlines=[]
+        row=conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
+        state=json.loads(row[0]) if row else {}
+        if (state.get('enabled') and not state.get('remaining') and
+                not conn.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running','paused','waiting_authorization') LIMIT 1").fetchone()):
+            deadlines.append(max(now,state.get('next_run',now)))
+        run=metadata_preparation.load(conn)
+        if run.get('state')=='active' and not run.get('job_id') and run.get('reason')=='waiting_input_grace':
+            grace=[]
+            for item in run.get('items',[]):
+                row=conn.execute('SELECT metadata FROM tracks WHERE id=?',(item['track_id'],)).fetchone()
+                if not row:break
+                readiness=input_readiness.describe(json.loads(row[0]),grace_seconds=settings.input_grace_seconds,now=now)
+                if readiness['state']=='ready':continue
+                if readiness['retry_after'] is None:break
+                grace.append(now+readiness['retry_after'])
+            else:
+                deadlines.append(max(grace,default=now))
+        return min(deadlines) if deadlines else None
