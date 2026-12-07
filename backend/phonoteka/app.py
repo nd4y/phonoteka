@@ -256,13 +256,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stop.set()
                 try:await asyncio.wait_for(notifier,timeout=12)
                 except asyncio.TimeoutError:notifier.cancel()
+            await asyncio.to_thread(metrics_collector.close)
             log('service_stopping')
 
     app = FastAPI(title="Фонотека API", version=__version__, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     from . import automation,scheduling,exports,operations,observability,preparation,work_folders
-    observability.install(app,settings)
+    metrics_collector = observability.install(app,settings)
     webhooks.install(app,settings)
     provider_attempts.install(app,settings)
     automation.install(app,settings)

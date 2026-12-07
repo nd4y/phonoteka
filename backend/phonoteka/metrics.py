@@ -20,8 +20,48 @@ class DatabaseCollector:
     def __init__(self, settings=None, inference_path=None):
         self.settings, self.inference_path = settings, inference_path
         self.lock = threading.Lock(); self.cached = []; self.checked = 0; self.success = 0
+        self.connection = None
+        self.identity = None
+        self.snapshot_version = None
+        self.snapshot = None
 
     def describe(self): return []
+
+    def close(self):
+        with self.lock:
+            self._close_connection()
+
+    def _close_connection(self):
+        if self.connection is not None:
+            self.connection.close()
+        self.connection = self.identity = self.snapshot_version = self.snapshot = None
+
+    def _application_metrics(self, now):
+        path = self.settings.db_path.resolve()
+        stat = path.stat()
+        identity = (path, stat.st_dev, stat.st_ino)
+        if identity != self.identity:
+            self._close_connection()
+            self.connection = sqlite3.connect(path.as_uri()+'?mode=ro', uri=True,
+                                              timeout=.3, check_same_thread=False)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute('PRAGMA query_only=ON')
+            self.identity = identity
+        conn = self.connection
+        conn.execute('BEGIN')
+        try:
+            # Establish the read snapshot before checking its generation.
+            conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
+            version = conn.execute('PRAGMA data_version').fetchone()[0]
+            if version == self.snapshot_version:
+                snapshot = self.snapshot
+            else:
+                snapshot = self.application_snapshot(conn)
+            metrics = self.application(conn, now, snapshot)
+        finally:
+            conn.rollback()
+        self.snapshot_version, self.snapshot = version, snapshot
+        return metrics
 
     def collect(self):
         with self.lock:
@@ -29,12 +69,15 @@ class DatabaseCollector:
             if now-self.checked >= 5:
                 self.checked = now
                 try:
-                    path = self.inference_path or self.settings.db_path
-                    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.3)) as conn:
-                        conn.row_factory = sqlite3.Row; conn.execute('PRAGMA query_only=ON'); conn.execute('BEGIN')
-                        self.cached = self.inference(conn,now) if self.inference_path else self.application(conn,now)
+                    if self.inference_path:
+                        with closing(sqlite3.connect(self.inference_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.3)) as conn:
+                            conn.row_factory = sqlite3.Row; conn.execute('PRAGMA query_only=ON'); conn.execute('BEGIN')
+                            self.cached = self.inference(conn,now)
+                    else:
+                        self.cached = self._application_metrics(now)
                     self.success = now
                 except Exception as exc:
+                    self._close_connection()
                     log('metrics_collection_failed',logging.WARNING,error_type=type(exc).__name__)
             yield gauge('collector_up','Aggregate SQLite snapshot succeeded at latest attempt',[((),int(self.success==self.checked))])
             yield gauge('collector_last_success_timestamp_seconds','Last successful aggregate snapshot',[((),self.success)])
@@ -46,9 +89,9 @@ class DatabaseCollector:
         return [gauge('inference_jobs','Persisted inference jobs',[((s,),counts.get(s,0)) for s in STATES],['state']),
                 gauge('inference_oldest_queued_age_seconds','Oldest queued inference age',[((),max(0,now-queued) if queued else 0)])]
 
-    def application(self, conn, now):
-        result = []
-        jobs = list(conn.execute("SELECT kind,state,stage,total,completed,failed,created_at,json_extract(s.public_payload,'$.retry_at') retry_at FROM jobs INDEXED BY jobs_status_cover JOIN job_status s ON s.job_id=jobs.id"))
+    def application(self, conn, now, snapshot=None):
+        jobs, breakers, static_metrics = self.application_snapshot(conn) if snapshot is None else snapshot
+        result = list(static_metrics)
         counts = {}; remaining = {}; waiting = {}; oldest = {}; storage_jobs={};storage_remaining={};storage_retry={};provider_wait_jobs={}
         for r in jobs:
             kind = bounded(r['kind'],KINDS); state = bounded(r['state'],STATES)
@@ -95,23 +138,29 @@ class DatabaseCollector:
             ('webhook_oldest_pending_age_seconds','Age of oldest undelivered notification',max(0,now-(queue['oldest']-2440587.5)*86400) if queue['oldest'] else 0),
             ('webhook_retry_wait_seconds','Delay before earliest pending notification retry',max(0,(retry['due'] or 0)-now))]:
             result.append(gauge(name,help,[((),value)]))
-        item_counts={}
-        item_states=('running','succeeded','deferred','failed','needs_review','conflict','interrupted')
-        for r in conn.execute('SELECT j.kind,i.state,COUNT(*) n FROM job_items i INDEXED BY job_items_status JOIN jobs j INDEXED BY jobs_status_cover ON j.id=i.job_id GROUP BY j.kind,i.state'):
-            key=(bounded(r['kind'],KINDS),bounded(r['state'],item_states));item_counts[key]=item_counts.get(key,0)+r['n']
-        result.append(gauge('job_items','Persisted latest item state, not a monotonic counter',[((k,s),item_counts.get((k,s),0)) for k in KINDS for s in item_states],['kind','state']))
         heartbeat=worker_liveness.read(self.settings.db_path,conn); age=max(0,now-heartbeat.get('at',0))
         result += [gauge('worker_heartbeat_age_seconds','Worker heartbeat age',[((),age)]),gauge('worker_online','Fresh active worker heartbeat',[((),int(worker_liveness.online(heartbeat,now)))])]
         for key in ('file_workers','io_threads'): result.append(gauge('worker_'+key,'Configured worker concurrency',[((),heartbeat.get(key,0))]))
         used = {r['provider']:r['n'] for r in conn.execute('SELECT provider,COUNT(*) n FROM provider_calls WHERE at>? GROUP BY provider',(now-86400,))}
-        cooldown = {}; cache = {}
-        for r in conn.execute("SELECT key,value FROM settings WHERE key LIKE 'provider_breaker:%'"):
-            cooldown[r['key'].split(':',1)[1]]=max(0,json.loads(r['value']).get('until',0)-now)
+        cooldown = {provider:max(0,until-now) for provider,until in breakers.items()}
+        cache = {}
         for r in conn.execute('SELECT provider,COUNT(*) n,COALESCE(SUM(payload_length),0) bytes FROM provider_cache_status WHERE expires>? GROUP BY provider',(now,)):
             cache[r['provider']]=(r['n'],r['bytes'])
         result.append(gauge('provider_daily_limit_enabled','Local rolling daily quota is enabled; remote rate limits always apply',[((),int(self.settings.provider_daily_limit>0))]))
         for name,help,fn in [('provider_requests_24h','Requests reserved in rolling 24h; gauge',lambda p:used.get(p,0)),('provider_budget_remaining','Remaining local rolling daily request budget; +Inf when disabled',lambda p:max(0,self.settings.provider_daily_limit-used.get(p,0)) if self.settings.provider_daily_limit else float('inf')),('provider_cooldown_seconds','Provider cooldown remaining',lambda p:cooldown.get(p,0)),('provider_cache_entries','Non-expired cache entries',lambda p:cache.get(p,(0,0))[0]),('provider_cache_bytes','Non-expired cache payload bytes',lambda p:cache.get(p,(0,0))[1])]:
             result.append(gauge(name,help,[((p,),fn(p)) for p in PROVIDERS],['provider']))
+        return result
+
+    def application_snapshot(self, conn):
+        """Read the catalogue aggregates and input rows that change only on commit."""
+        jobs = list(conn.execute("SELECT kind,state,stage,total,completed,failed,created_at,json_extract(s.public_payload,'$.retry_at') retry_at FROM jobs INDEXED BY jobs_status_cover JOIN job_status s ON s.job_id=jobs.id"))
+        breakers = {r['key'].split(':',1)[1]:json.loads(r['value']).get('until',0)
+                    for r in conn.execute("SELECT key,value FROM settings WHERE key LIKE 'provider_breaker:%'")}
+        item_counts={}
+        item_states=('running','succeeded','deferred','failed','needs_review','conflict','interrupted')
+        for r in conn.execute('SELECT j.kind,i.state,COUNT(*) n FROM job_items i INDEXED BY job_items_status JOIN jobs j INDEXED BY jobs_status_cover ON j.id=i.job_id GROUP BY j.kind,i.state'):
+            key=(bounded(r['kind'],KINDS),bounded(r['state'],item_states));item_counts[key]=item_counts.get(key,0)+r['n']
+        result = [gauge('job_items','Persisted latest item state, not a monotonic counter',[((k,s),item_counts.get((k,s),0)) for k in KINDS for s in item_states],['kind','state'])]
         recognition=conn.execute("SELECT COUNT(*) identities,COALESCE(SUM(json_extract(value,'$.calls')),0) spent,SUM(CASE WHEN json_extract(value,'$.calls')>=json_extract(value,'$.limit') THEN 1 ELSE 0 END) exhausted FROM settings WHERE key LIKE 'recognition_usage:%'").fetchone()
         result.append(gauge('recognition_budget_identities','Persistent audio identity quotas; a new batch does not reset them',[(('open',),recognition['identities']-(recognition['exhausted'] or 0)),(('exhausted',),recognition['exhausted'] or 0)],['state']))
         result.append(gauge('recognition_budget_spent_calls','Fingerprint reservations shared across providers and batches',[((),recognition['spent'])]))
@@ -138,4 +187,4 @@ class DatabaseCollector:
             p=bounded(r['provider'],PROVIDERS);s=bounded(r['state'],('fingerprint_match','no_match','candidates','provider_unavailable','provider_cooldown','rate_limited','budget_exhausted','provider_disabled','recognition_attempt_budget_exhausted','recognition_identity_required'))
             sources[p,s]=sources.get((p,s),0)+r['n']
         result.append(gauge('analysis_sources','Current revision analysis outcomes',[((p,s),n) for (p,s),n in sources.items()],['provider','state']))
-        return result
+        return jobs, breakers, result

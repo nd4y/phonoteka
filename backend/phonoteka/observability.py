@@ -6,7 +6,8 @@ from .telemetry import Metrics, ObserveHTTP, CONTENT_TYPE_LATEST, metrics_author
 
 
 def install(app, settings):
-    metrics = Metrics('app'); metrics.registry.register(DatabaseCollector(settings))
+    collector = DatabaseCollector(settings)
+    metrics = Metrics('app'); metrics.registry.register(collector)
     app.state.metrics = metrics
     app.add_middleware(ObserveHTTP,metrics=metrics)
 
@@ -35,3 +36,5 @@ def install(app, settings):
             return Response(bytes(body),media_type=CONTENT_TYPE_LATEST,headers={'Cache-Control':'no-store'})
         except httpx.HTTPError:
             raise HTTPException(503,detail='Component metrics unavailable') from None
+
+    return collector
