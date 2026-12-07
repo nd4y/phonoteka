@@ -5,13 +5,14 @@ import json
 import logging
 import sqlite3
 import sys
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
-from phonoteka import db
+from phonoteka import db, metrics
 from phonoteka import media,provider_policy
 from phonoteka.app import create_app
 from phonoteka.metrics import DatabaseCollector
@@ -115,6 +116,58 @@ def test_missing_db_is_reported_without_creating_a_database(settings):
     from prometheus_client import generate_latest
     assert samples(generate_latest(registry).decode())['phonoteka_collector_up',()]==0
     assert not settings.db_path.exists()
+
+
+def test_metrics_reuses_catalogue_counts_and_refreshes_time_based_values(settings, monkeypatch):
+    from contextlib import closing
+    from prometheus_client import generate_latest
+
+    now = 1_800_000_000
+    monkeypatch.setattr(metrics, 'time', SimpleNamespace(time=lambda: now))
+    db.initialize(settings.db_path)
+    seed(settings, 'first.mp3')
+    with db.transaction(settings.db_path) as conn:
+        conn.execute("INSERT INTO provider_calls(provider,at) VALUES('youtube',?)",(now-86400+2,))
+        conn.execute("INSERT INTO provider_cache(key,provider,payload,expires) VALUES('test','youtube','{}',?)",(now+2,))
+        conn.execute("INSERT INTO settings(key,value) VALUES('provider_breaker:youtube',?)",(json.dumps({'until':now+10}),))
+    collector = DatabaseCollector(settings)
+    registry = Metrics('app').registry
+    registry.register(collector)
+    snapshot = collector.application_snapshot
+    refreshes = []
+
+    def count_snapshot(conn):
+        refreshes.append(now)
+        return snapshot(conn)
+
+    monkeypatch.setattr(collector, 'application_snapshot', count_snapshot)
+    youtube = (('provider','youtube'),)
+    try:
+        initial = samples(generate_latest(registry).decode())
+        assert initial['phonoteka_collection_files',()] == 1
+        assert initial['phonoteka_provider_requests_24h',youtube] == 1
+        assert initial['phonoteka_provider_cache_entries',youtube] == 1
+        assert initial['phonoteka_provider_cooldown_seconds',youtube] == 10
+        assert not collector.connection.in_transaction
+
+        now += 6
+        later = samples(generate_latest(registry).decode())
+        assert len(refreshes) == 1
+        assert later['phonoteka_collection_files',()] == 1
+        assert later['phonoteka_provider_requests_24h',youtube] == 0
+        assert later['phonoteka_provider_cache_entries',youtube] == 0
+        assert later['phonoteka_provider_cooldown_seconds',youtube] == 4
+        assert later['phonoteka_collector_last_success_timestamp_seconds',()] == now
+
+        seed(settings, 'second.mp3')
+        now += 6
+        updated = samples(generate_latest(registry).decode())
+        assert len(refreshes) == 2
+        assert updated['phonoteka_collection_files',()] == 2
+        with closing(sqlite3.connect(settings.db_path)) as writer:
+            assert writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
+    finally:
+        collector.close()
 
 
 def test_queue_and_provider_snapshots_are_gauges_and_survive_new_registry(settings):
