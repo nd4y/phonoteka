@@ -80,6 +80,8 @@ Status and job activity recover after a stalled server read. Failed updates are 
 
 Skipping a record shows a next-record transition, without claiming that the file is being written. [Review feedback](docs/en/review-queue-feedback.md).
 
+Source comparison keeps the file's existing spelling by default when only the presentation of a tag differs. Recording badges identify disagreeing fingerprint results. [Review feedback](docs/en/review-queue-feedback.md).
+
 A saved proposal shows its cover beside the current file's cover before writing the audio. [Record review](docs/en/review-preparation.md).
 
 **Needs review** groups tracks by the next action: prepare data, choose a candidate, listen, or fix a file. Open the queue from the Overview, guide or collection menu. **Prepare available** queues bounded recording rechecks and lyric alignment drafts; disputed results remain pending. The summary, category counters and list use the same rules. [Review workflow](docs/en/review-preparation.md).

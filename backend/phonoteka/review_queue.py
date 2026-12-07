@@ -112,10 +112,12 @@ def project(conn, settings, ids=None, *, candidates_only=False):
             usage = conn.execute('SELECT value FROM settings WHERE key=?', (provider_attempts.RECOGNITION_PREFIX + str(identity),)).fetchone() if identity else None
             remaining = max(0, provider_attempts.RECOGNITION_CALL_LIMIT - (json.loads(usage['value']).get('calls', 0) if usage else 0))
             if not remaining: kind = None
-            reason('prepare' if kind else 'listen', 'possible_mix',
-                   'Сверим разнесённые фрагменты в пределах оставшегося лимита. Спорный состав останется на проверке.' if kind else
-                   'Лимит распознавания использован. Сравните сохранённые результаты и прослушайте запись.' if not remaining else
-                   'Прослушайте запись и уточните, одна ли это композиция.', kind)
+            message = ('Сверим разнесённые фрагменты в пределах оставшегося лимита.' if kind else
+                       'Лимит распознавания использован. Сравните сохранённые результаты и прослушайте запись.' if not remaining else
+                       'Прослушайте запись и уточните, одна ли это композиция.')
+            if recording_review.recognition_conflict(meta, row['sha256']):
+                message = 'Ранее сервис распознавания сопоставил фрагменты файла с разными записями. ' + message
+            reason('prepare' if kind else 'listen', 'possible_mix', message, kind)
             if value['action']: value['action']['maximum_requests'] = remaining
         elif state == 'pending':
             text = p['data'].get('lrc'); untimed = False

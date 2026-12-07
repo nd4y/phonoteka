@@ -146,12 +146,19 @@ def test_exhausted_recognition_budget_and_owner_classification_have_no_auto_acti
     authenticated(client, settings); tid, sha = seed(settings); meta = mix(settings, tid, sha)
     with db.transaction(settings.db_path) as conn:
         conn.execute('INSERT INTO settings VALUES(?,?)', (provider_attempts.RECOGNITION_PREFIX+'a'*64, db.encode({'calls': provider_attempts.RECOGNITION_CALL_LIMIT})))
-    assert client.get('/api/tracks/'+tid).json()['review']['action'] is None
+    track = client.get('/api/tracks/'+tid).json()
+    assert track['tags']['title'] == 'Example'
+    assert track['review']['action'] is None
+    assert track['review']['message'].startswith('Ранее сервис распознавания сопоставил фрагменты')
+    assert 'Лимит распознавания использован' in track['review']['message']
+    gap = next(item for item in track['enrichment_gaps'] if item['field'] == 'synced_lyrics')
+    assert gap['code'] == 'recording_unconfirmed' and 'фрагменты' in gap['message']
     with db.transaction(settings.db_path) as conn:
         conn.execute('DELETE FROM settings WHERE key=?', (provider_attempts.RECOGNITION_PREFIX+'a'*64,))
         meta['recording_classification']['origin'] = 'owner'
         conn.execute('UPDATE tracks SET metadata=? WHERE id=?', (db.encode(meta), tid))
-    assert client.get('/api/tracks/'+tid).json()['review']['category'] == 'listen'
+    review = client.get('/api/tracks/'+tid).json()['review']
+    assert review['category'] == 'listen' and 'сервис распознавания' not in review['message']
 
 
 def agreed():

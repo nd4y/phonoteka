@@ -35,6 +35,7 @@ type PreviewField = {
   before: unknown;
   after: unknown;
   changed: boolean;
+  preserve_by_default?: boolean;
   source: { provider?: string; candidate_id?: string };
 };
 function revealHeading(heading: HTMLHeadingElement | null) {
@@ -53,6 +54,32 @@ export type SelectionPreview = {
   lyric_adjustment?: string | null;
   replaces_proposal: boolean;
 };
+
+type Comparison = { preview: SelectionPreview; excluded: string[]; visible: boolean };
+
+export function previewExclusions(
+  preview: SelectionPreview,
+  previous?: Pick<Comparison, "preview" | "excluded">,
+): string[] {
+  const priorFields = new Map(previous?.preview.fields.map((field) => [field.field, field]));
+  const priorExcluded = new Set(previous?.excluded);
+  return preview.fields
+    .filter((field) => {
+      const prior = priorFields.get(field.field);
+      if (
+        prior &&
+        prior.preserve_by_default === field.preserve_by_default &&
+        prior.source.provider === field.source.provider &&
+        prior.source.candidate_id === field.source.candidate_id &&
+        JSON.stringify(prior.before) === JSON.stringify(field.before) &&
+        JSON.stringify(prior.after) === JSON.stringify(field.after)
+      ) {
+        return priorExcluded.has(field.field);
+      }
+      return field.preserve_by_default;
+    })
+    .map((field) => field.field);
+}
 
 function PreviewValue({ field, value }: { field: string; value: unknown }) {
   if (field === "cover") return <span>{value ? "Есть обложка" : "Нет обложки"}</span>;
@@ -109,6 +136,9 @@ export function SourceSelectionComparison({
               {sourceNames[field.source.provider || ""] || field.source.provider}
               {!field.changed && " · Уже в файле"}
             </span>
+            {field.preserve_by_default && excluded.includes(field.field) && (
+              <span className="muted small">Сохраняем написание из файла.</span>
+            )}
           </div>
           <div className="source-diff-values">
             <div>
@@ -125,6 +155,9 @@ export function SourceSelectionComparison({
           </div>
         </article>
       ))}
+      {preview.fields.length > 0 && excluded.length === preview.fields.length && (
+        <p className="muted small">Чтобы включить поле в предложение, отметьте его.</p>
+      )}
       {!!preview.blocked_fields.length && (
         <p className="notice info">
           Закреплены и сохранятся:{" "}
@@ -335,8 +368,9 @@ export function SourceCandidatePicker({
   onSelectionActive?: (value: boolean) => void;
 }) {
   const [chosen, setChosen] = useState<string[]>([]);
-  const [preview, setPreview] = useState<SelectionPreview | null>(null);
-  const [excluded, setExcluded] = useState<string[]>([]);
+  const [comparison, setComparison] = useState<Comparison | null>(null);
+  const preview = comparison?.visible ? comparison.preview : null;
+  const excluded = comparison?.excluded ?? [];
   const [pending, setPending] = useState<"preview" | "save" | null>(null);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -346,8 +380,10 @@ export function SourceCandidatePicker({
   }, [onSelectionActive, selectionActive]);
   useEffect(() => () => onSelectionActive?.(false), [onSelectionActive]);
   const heading = useRef<HTMLHeadingElement>(null);
+  const hidePreview = () =>
+    setComparison((old) => (old?.visible ? { ...old, visible: false } : old));
   const returnToChoices = () => {
-    setPreview(null);
+    hidePreview();
     revealHeading(heading.current);
   };
   useBackLayer(!!preview, () => {
@@ -374,11 +410,12 @@ export function SourceCandidatePicker({
   const disabled = changed || analysis.stale || !track.can_write || !!pending;
   const choose = (kind: string, id?: string) => {
     setChosen((old) => chooseCandidate(old, analysis.candidates, kind, id));
-    setPreview(null);
+    hidePreview();
     setError("");
     setSaved(false);
   };
   async function submit(save: boolean) {
+    if (save && !preview) return;
     setPending(save ? "save" : "preview");
     setError("");
     try {
@@ -389,8 +426,8 @@ export function SourceCandidatePicker({
           headers: { "If-Match": `"${track.sha256}"` },
           body: JSON.stringify({
             candidate_ids: chosen,
-            ...(save
-              ? { preview_revision: preview!.preview_revision, excluded_fields: excluded }
+            ...(save && preview
+              ? { preview_revision: preview.preview_revision, excluded_fields: excluded }
               : {}),
           }),
         },
@@ -398,17 +435,20 @@ export function SourceCandidatePicker({
       if (!alive.current) return;
       if (save) {
         setChosen([]);
-        setPreview(null);
+        setComparison(null);
         setSaved(true);
         onRefresh();
       } else {
-        setExcluded([]);
-        setPreview(response);
+        setComparison((old) => ({
+          preview: response,
+          excluded: previewExclusions(response, old ?? undefined),
+          visible: true,
+        }));
       }
     } catch (err) {
       if (alive.current) {
         setError(messageFor(err));
-        setPreview(null);
+        hidePreview();
       }
     } finally {
       if (alive.current) setPending(null);
@@ -511,9 +551,15 @@ export function SourceCandidatePicker({
             excluded={excluded}
             disabled={disabled}
             onToggle={(field) =>
-              setExcluded((old) =>
-                old.includes(field) ? old.filter((value) => value !== field) : [...old, field],
-              )
+              setComparison((old) => {
+                if (!old?.visible) return old;
+                return {
+                  ...old,
+                  excluded: old.excluded.includes(field)
+                    ? old.excluded.filter((value) => value !== field)
+                    : [...old.excluded, field],
+                };
+              })
             }
           />
           <div className="button-row">

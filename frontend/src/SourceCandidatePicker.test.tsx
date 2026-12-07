@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SourceCandidatePicker, SourceSelectionComparison } from "./SourceCandidatePicker";
+import {
+  previewExclusions,
+  SourceCandidatePicker,
+  SourceSelectionComparison,
+  type SelectionPreview,
+} from "./SourceCandidatePicker";
 import { chooseCandidate, groupCandidates, lyricsSummary } from "./sourceCandidates";
 import type { Candidate, Track } from "./types";
 
@@ -50,6 +55,30 @@ const track: Track = {
     sources: [],
     candidates,
   },
+};
+
+const spellingPreview: SelectionPreview = {
+  preview_revision: "first",
+  blocked_fields: [],
+  omitted_fields: [],
+  replaces_proposal: false,
+  fields: [
+    {
+      field: "title",
+      before: ["Название — уточнение"],
+      after: "Название - уточнение",
+      changed: true,
+      preserve_by_default: true,
+      source: { provider: "musicbrainz", candidate_id: "mb" },
+    },
+    {
+      field: "cover",
+      before: false,
+      after: true,
+      changed: true,
+      source: { provider: "coverartarchive", candidate_id: "cover" },
+    },
+  ],
 };
 
 describe("source selection decisions", () => {
@@ -191,6 +220,43 @@ describe("source selection decisions", () => {
     ])
       expect(html).toContain(value);
     expect(html).not.toContain('checked=""');
+  });
+  it("keeps embedded spelling by default and shows an explicitly included source spelling", () => {
+    const preview = { ...spellingPreview, fields: [spellingPreview.fields[0]] };
+    expect(previewExclusions(preview)).toEqual(["title"]);
+    const renderPreview = (excluded: string[]) =>
+      renderToStaticMarkup(
+        <SourceSelectionComparison
+          preview={preview}
+          excluded={excluded}
+          disabled={false}
+          onToggle={() => {}}
+        />,
+      );
+    expect(renderPreview(["title"])).toContain("Сохраняем написание из файла.");
+    expect(renderPreview(["title"])).toContain("Чтобы включить поле в предложение, отметьте его.");
+    expect(renderPreview(["title"])).not.toContain('checked=""');
+    expect(renderPreview([])).toContain('checked=""');
+    expect(renderPreview([])).not.toContain("Сохраняем написание из файла.");
+  });
+  it("uses a fresh default only if the compared field changed", () => {
+    expect(previewExclusions(spellingPreview)).toEqual(["title"]);
+    const previous = { preview: spellingPreview, excluded: ["cover"] };
+    expect(previewExclusions(spellingPreview, previous)).toEqual(["cover"]);
+
+    const [title, cover] = spellingPreview.fields;
+    const alternateCover = {
+      ...spellingPreview,
+      preview_revision: "alternate-cover",
+      fields: [title, { ...cover, source: { ...cover.source, candidate_id: "different-cover" } }],
+    };
+    expect(previewExclusions(alternateCover, previous)).toEqual([]);
+    const alternateTitle = {
+      ...spellingPreview,
+      preview_revision: "alternate-title",
+      fields: [{ ...title, after: "НАЗВАНИЕ - УТОЧНЕНИЕ" }, cover],
+    };
+    expect(previewExclusions(alternateTitle, previous)).toEqual(["title", "cover"]);
   });
   it("distinguishes mixed timing from a complete timed text", () => {
     expect(lyricsSummary("[00:01]One\nTwo")).toContain("Часть строк");
