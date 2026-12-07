@@ -60,9 +60,11 @@ describe("explicit recording classification", () => {
     ).not.toBe(recordingPanelKey(conflicting));
   });
 
-  it("shows a composite recording warning without claiming automatic splitting or accepted metadata", () => {
+  it("explains conflicting recognition answers even when the file already has tags and cover art", () => {
     const mix: Track = {
       ...track,
+      tags: { title: "Название", artist: "Исполнитель", album: "Саундтрек" },
+      has_art: true,
       possible_mix: true,
       record_type: "possible_mix",
       recording_classification: {
@@ -73,7 +75,7 @@ describe("explicit recording classification", () => {
         reason: "conflicting_segment_recording_ids",
       },
     };
-    expect(recordingLabel(mix)).toBe("Возможный микс");
+    expect(recordingLabel(mix)).toBe("Разные ответы");
     const markup = renderToStaticMarkup(
       <RecordingTypePanel
         track={mix}
@@ -82,10 +84,66 @@ describe("explicit recording classification", () => {
         onDirtyChange={() => {}}
       />,
     );
-    expect(markup).toContain("Разные фрагменты аудио сопоставлены с разными записями");
+    expect(markup).toContain("Сервис распознавания сопоставил фрагменты файла с разными записями");
     expect(markup).toContain("не принимает теги, текст или таймкоды и не разделяет аудио");
-    expect(markup).toContain("до подтверждения");
+    expect(markup).toContain("изменение файла и публикация заблокированы");
+    expect(markup).not.toContain("Файл отмечен как возможный микс");
     expect(markup).not.toContain("conflicting_segment_recording_ids");
+    expect(recordingLabel({ ...mix, sha256: "b".repeat(64) })).toBe("Возможный микс");
+  });
+
+  it("distinguishes a manual mix decision from a recognition conflict", () => {
+    const mix: Track = {
+      ...track,
+      possible_mix: true,
+      record_type: "possible_mix",
+      recording_classification: {
+        kind: "possible_mix",
+        origin: "owner",
+        input_sha256: track.sha256,
+        version: 1,
+        reason: "Проверены фрагменты",
+      },
+    };
+    expect(recordingLabel(mix)).toBe("Микс отмечен вручную");
+    const markup = renderToStaticMarkup(
+      <RecordingTypePanel
+        track={mix}
+        disabled={false}
+        onChanged={() => {}}
+        onDirtyChange={() => {}}
+      />,
+    );
+    expect(markup).toContain("Подтверждено вручную, версия 1: Проверены фрагменты");
+    expect(markup).toContain("изменение файла и публикация заблокированы");
+    expect(markup).not.toContain("Сервис распознавания сопоставил фрагменты");
+  });
+
+  it("describes a successful fragment recheck as an individual recording", () => {
+    const rechecked: Track = {
+      ...track,
+      possible_mix: false,
+      record_type: "single_recording",
+      recording_classification: {
+        kind: "single_recording",
+        origin: "segment_recheck",
+        input_sha256: track.sha256,
+        version: 1,
+        reason: "three_separated_fragments_agree",
+      },
+    };
+    expect(recordingLabel(rechecked)).toBe("Отдельная запись");
+    const markup = renderToStaticMarkup(
+      <RecordingTypePanel
+        track={rechecked}
+        disabled={false}
+        onChanged={() => {}}
+        onDirtyChange={() => {}}
+      />,
+    );
+    expect(markup).toContain("Повторная проверка фрагментов указала на одну запись");
+    expect(markup).not.toContain("с разными записями");
+    expect(markup).not.toContain("заблокированы");
   });
 
   it("binds the owner decision to exact current SHA and decision version", () => {

@@ -22,6 +22,11 @@ def possible_mix(metadata, revision):
     return current.get('kind') == 'possible_mix' or metadata.get('possible_mix') is True
 
 
+def recognition_conflict(metadata, revision):
+    current = decision(metadata, revision)
+    return current.get('kind') == 'possible_mix' and current.get('origin') == 'segment_conflict'
+
+
 def catalog_status(previous, mixed):
     return 'needs_review' if mixed and previous not in {'missing','error','conflict'} else previous
 

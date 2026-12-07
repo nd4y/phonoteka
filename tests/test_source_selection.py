@@ -96,6 +96,35 @@ def test_preview_is_read_only_and_save_matches_reviewed_fields(client, settings)
     assert duplicate.status_code == 412 and duplicate.json()['code'] == 'selection_preview_stale'
 
 
+def test_preview_can_keep_embedded_spelling_while_accepting_missing_fields(client, settings):
+    headers = authenticated(client, settings)
+    tid, sha = seed(settings)
+    original = "Lumiere - Vers l'aube"
+    alternate = "Lumière ‐ Vers l’Aube"
+    with db.transaction(settings.db_path) as conn:
+        meta = json.loads(conn.execute('SELECT metadata FROM tracks WHERE id=?', (tid,)).fetchone()['metadata'])
+        meta['tags']['title'] = [original]
+        conn.execute('UPDATE tracks SET metadata=? WHERE id=?', (db.encode(meta), tid))
+    candidate = {'id':'mb:format', 'kind':'metadata', 'provider':'musicbrainz',
+                 'tags':{'title':alternate, 'album':'New album'}, 'match':{'reasons':[]}}
+    analysis(settings, tid, sha, [candidate])
+    path = f'/api/tracks/{tid}/analysis/'
+    auth = {**headers, 'If-Match': sha}
+    params = {'candidate_ids': [candidate['id']]}
+    preview = client.post(path+'preview', headers=auth, json=params)
+    assert preview.status_code == 200, preview.text
+    fields = {item['field']: item for item in preview.json()['fields']}
+    assert fields['title']['changed'] and fields['title']['preserve_by_default']
+    assert fields['title']['before'] == [original] and fields['title']['after'] == alternate
+    assert fields['album']['changed'] and not fields['album']['preserve_by_default']
+    saved = client.post(path+'select', headers=auth,
+                        json={**params, 'preview_revision': preview.json()['preview_revision'], 'excluded_fields': ['title']})
+    assert saved.status_code == 201, saved.text
+    payload = json.loads(db.fetchone(settings.db_path, 'SELECT payload FROM proposals WHERE id=?', (saved.json()['id'],))['payload'])
+    assert payload['tags'] == {'album':'New album'} and 'title' not in payload['field_sources']
+    assert client.get(f'/api/tracks/{tid}').json()['tags']['title'] == original
+
+
 def test_selected_fields_preserve_tags_and_lyrics_omitted_in_comparison(client, settings):
     headers = authenticated(client, settings)
     tid, sha = seed(settings, lrc='Existing words')

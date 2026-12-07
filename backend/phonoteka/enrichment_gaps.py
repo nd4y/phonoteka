@@ -158,7 +158,10 @@ def describe(conn, settings, row, *, analysis=None, proposal=None, connection=No
             add('invalid_audio', 'Аудио не удалось прочитать.', 'sources', 'Проверьте исходный файл или создайте читаемую копию, если звук декодируется.')
             continue
         if recording_review.possible_mix(meta, row['sha256']):
-            add('recording_unconfirmed', 'Возможно, это несколько композиций в одном файле.', 'sources', 'Прослушайте запись и уточните её тип перед применением данных.')
+            message = ('Ранее сервис распознавания сопоставил фрагменты файла с разными записями.'
+                       if recording_review.recognition_conflict(meta, row['sha256']) else
+                       'Тип записи остаётся на проверке.')
+            add('recording_unconfirmed', message, 'sources', 'Прослушайте запись и уточните её тип перед применением данных.')
             continue
         if not meta.get('write_supported', meta.get('format') in {'mp3', 'flac'}):
             add('format_requires_preparation', 'В этот формат нельзя записать данные напрямую.', 'sources', 'Создайте редактируемую копию в разделе источников.')

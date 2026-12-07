@@ -2,16 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { api, messageFor } from "./api";
 import type { RecordingKind, Track } from "./types";
 
+function currentClassification(track: Track) {
+  return track.recording_classification?.input_sha256 === track.sha256
+    ? track.recording_classification
+    : undefined;
+}
+
 export function recordingLabel(track: Track) {
-  if (track.possible_mix || track.record_type === "possible_mix") return "Возможный микс";
+  if (track.possible_mix || track.record_type === "possible_mix") {
+    const current = currentClassification(track);
+    if (current?.origin === "segment_conflict") return "Разные ответы";
+    if (current?.origin === "owner" && current.kind === "possible_mix") {
+      return "Микс отмечен вручную";
+    }
+    return "Возможный микс";
+  }
   return track.record_type === "single_recording" ? "Отдельная запись" : "";
 }
 
 export function recordingPanelKey(track: Track) {
-  const current =
-    track.recording_classification?.input_sha256 === track.sha256
-      ? track.recording_classification
-      : undefined;
+  const current = currentClassification(track);
   return JSON.stringify([
     track.id,
     track.sha256,
@@ -24,10 +34,7 @@ export function recordingPanelKey(track: Track) {
 }
 
 export function classificationRequest(track: Track, kind: RecordingKind, reason: string) {
-  const current =
-    track.recording_classification?.input_sha256 === track.sha256
-      ? track.recording_classification
-      : undefined;
+  const current = currentClassification(track);
   return {
     method: "PUT",
     headers: { "If-Match": track.sha256 },
@@ -121,10 +128,7 @@ export function RecordingTypePanel({
     },
     [track.id, track.sha256],
   );
-  const current =
-    track.recording_classification?.input_sha256 === track.sha256
-      ? track.recording_classification
-      : undefined;
+  const current = currentClassification(track);
   async function save() {
     if (disabled || saving || cue || reason.trim().length < 5) return;
     const request = serial.current;
@@ -151,20 +155,23 @@ export function RecordingTypePanel({
       <h2 id={`recording-type-${track.id}`}>Состав записи</h2>
       {track.possible_mix ? (
         <p className="warning-text" role="status">
-          Возможно, файл содержит несколько записей. Теги отдельной песни, автоматическая запись и
-          публикация заблокированы до подтверждения.
+          {current?.origin === "segment_conflict"
+            ? "Сервис распознавания сопоставил фрагменты файла с разными записями. Состав записи требует проверки."
+            : "Файл отмечен как возможный микс или сборная запись."}{" "}
+          До подтверждения отдельной записи изменение файла и публикация заблокированы.
         </p>
       ) : (
         <p className="muted small">
           {recordingLabel(track) || "Тип записи пока не подтверждён вручную."}
         </p>
       )}
-      {current && (
+      {current?.origin === "owner" && (
         <p className="muted small">
-          {current.origin === "owner"
-            ? `Подтверждено вручную, версия ${current.version}: ${current.reason}`
-            : "Разные фрагменты аудио сопоставлены с разными записями."}
+          Подтверждено вручную, версия {current.version}: {current.reason}
         </p>
+      )}
+      {current?.origin === "segment_recheck" && !track.possible_mix && (
+        <p className="muted small">Повторная проверка фрагментов указала на одну запись.</p>
       )}
       <p className="muted small">
         Подтверждение относится к текущей ревизии файла. Оно не принимает теги, текст или таймкоды и

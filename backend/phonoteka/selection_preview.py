@@ -1,7 +1,20 @@
 """Read-only source comparison, bound to the decisions it was made against."""
 import json
+import unicodedata
 
 from . import field_policy, lyrics_document
+from .providers import normalized
+
+
+def preferred_original(before, after):
+    # This is a checkbox default for an existing value. Identity matching and
+    # the manual choice keep their original comparisons.
+    def spelling(value):
+        text = unicodedata.normalize('NFD', value)
+        return normalized(''.join(char for char in text if unicodedata.category(char) != 'Mn'))
+
+    existing = [spelling(value) for value in before]
+    return bool(existing and all(existing) and existing == [spelling(value) for value in after])
 
 
 def revision(conn, row, analysis, payload):
@@ -23,7 +36,10 @@ def compare(settings, conn, row, payload, token):
     fields = []
     for name, after in field_policy.payload_values(proposed).items():
         before = field_policy.current_value(settings, row, name)
-        unchanged = before == field_policy.normalized_value(name, after)
+        proposed_value = field_policy.normalized_value(name, after)
+        unchanged = before == proposed_value
+        keep = (name in {'title', 'artist', 'album'} and not unchanged
+                and preferred_original(before, proposed_value))
         if name == 'cover':
             before = bool(meta.get('has_art'))
             after = bool(after)
@@ -31,6 +47,7 @@ def compare(settings, conn, row, payload, token):
             before = meta.get('tags', {}).get(name)
         fields.append({'field': name, 'before': before, 'after': after,
                        'changed': not unchanged,
+                       'preserve_by_default': keep,
                        'source': proposed.get('field_sources', {}).get(name, {})})
     previous = conn.execute('SELECT id FROM proposals WHERE track_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1', (row['id'],)).fetchone()
     return {'preview_revision': token, 'fields': fields,
