@@ -34,9 +34,19 @@ def receipt_key(kind, token):
     return PREFIX + kind + ':' + token
 
 
-def project(conn, settings, ids=None):
+def project(conn, settings, ids=None, *, candidates_only=False):
     completed = catalog_sources.completed_sources(conn)
     where = ' AND t.id IN (SELECT value FROM json_each(?))' if ids is not None else ''
+    if candidates_only:
+        # This is a superset of the classified rows. False flags, stale
+        # classification and unchanged proposals still use the same rules below.
+        where += ''' AND (
+            t.status IN ('error','missing','conflict','needs_review')
+            OR json_extract(t.metadata,'$.possible_mix')=1
+            OR json_type(t.metadata,'$.recording_classification') IS NOT NULL
+            OR json_type(t.metadata,'$.input_error') IS NOT NULL
+            OR json_type(t.metadata,'$.cue.errors') IS NOT NULL
+            OR EXISTS (SELECT 1 FROM proposals WHERE track_id=t.id))'''
     rows = conn.execute('''SELECT t.id,t.sha256,t.status,
         json_object('tags',json(COALESCE(json_extract(t.metadata,'$.tags'),'{}')),
           'lrc',json_extract(t.metadata,'$.lrc'),'lyrics',json_extract(t.metadata,'$.lyrics'),
@@ -137,6 +147,10 @@ def project(conn, settings, ids=None):
 def counts(values):
     counted = Counter(v['category'] for v in values.values() if v['category'])
     return {'total': sum(counted.values()), **{name: counted[name] for name in CATEGORIES}}
+
+
+def catalogue_counts(conn, settings):
+    return counts(project(conn, settings, candidates_only=True))
 
 
 def selection(values, filter):

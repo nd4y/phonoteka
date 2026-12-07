@@ -8,6 +8,8 @@ A quiet SSE subscription waits for a commit or the session deadline. Bearer use 
 
 The webhook sender waits for committed outbox work or an existing delivery deadline. Metrics snapshots invalidate on changes in their inputs, including job and catalogue projections, and ignore unrelated token/session writes. Time-based measurements still reflect the scrape time.
 
+The summary groups file counts by format in one SQLite pass. Review counts load only possible candidates and use the same classification rules as the review list. The event stream looks up history boundaries by primary key.
+
 The default Compose runs without recurring Docker probes. Use the existing health and protected metrics endpoints on demand. The example configuration lists optional scrape targets as comments. Dedicated local tracing can be started separately when needed. To stop the dedicated trace stack, first turn off Phonoteka's exporters. Stopping those services keeps their volumes and accepted data. The exporter waits indefinitely with an empty buffer and schedules a send deadline only after a span is queued.
 
 For acceptance, measure both a quiet interval and a new committed operation. Cover a paused/held task, hidden tab, idle bearer stream, revocation, scheduler deadline and webhook retry. Check on the actual stack that externally configured scrape and health jobs follow the selected mode. Measure process counters and volume counters separately on shared hosts.

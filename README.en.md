@@ -35,7 +35,8 @@ metadata services. [Refreshing lyric searches](docs/en/lyric-search-preparation.
 
 Phonoteka waits for events while idle. Its scheduler starts recurring work on an
 explicit schedule. Queue, event stream, interface and delivery wake when state
-changes. Health checks and metrics are available on demand.
+changes. The summary counts catalogue entries without loading every track's review card.
+Health checks and metrics are available on demand.
 [Idle disk activity and metrics collection](docs/en/idle-io.md).
 
 Incomplete fingerprint titles or artists have a separate reason instead of a recording-conflict
