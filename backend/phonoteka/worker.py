@@ -22,7 +22,7 @@ import uuid
 from contextvars import copy_context
 
 from . import work_folders, db, media, cue, cue_export, inference_client, intake, recognition, loudness, scheduling, exports, youtube, field_policy, provider_policy, provider_attempts, input_readiness, automation, recording_review, processing_activity, scan_inventory
-from . import publication_signal, worker_liveness, db_watch
+from . import publication_signal, worker_liveness, db_watch, source_title_restore
 from .providers import Providers, ProviderError
 from .enrichment_gaps import can_search_album, matches_music_gap
 from .config import Settings
@@ -747,13 +747,20 @@ class Worker:
         metadata['hash_verified_at'] = db.utcnow()
         result = dict(result)
         result["after_sha256"] = result.get("after_sha256", result.get("sha256"))
+        restoration = item.get(source_title_restore.ITEM)
+        if restoration:
+            receipt = source_title_restore.receipt(path, restoration, result)
+            result[source_title_restore.ITEM] = incoming_result[source_title_restore.ITEM] = receipt
         with db.transaction(self.settings.db_path) as conn:
             current = conn.execute("SELECT * FROM tracks WHERE id=?", (track_id,)).fetchone()
             old = json.loads(current["metadata"])
             result['canonical_before'] = media_slots.canonical_snapshot(old)
             if old.get('artwork_transform'): result['artwork_transform_before'] = old['artwork_transform']
             provenance=old.get('usage_provenance',{})
-            if job['kind']=='apply':provenance={**provenance,**item['proposal'].get('field_sources',{})}
+            if job['kind']=='apply':
+                provenance = {**provenance, **item['proposal'].get('field_sources', {})}
+                if restoration:
+                    provenance['title'] = source_title_restore.title_provenance(metadata['tags']['title'], restoration)
             elif job['kind']=='rollback':
                 previous_history=conn.execute('SELECT details FROM history WHERE id=? AND track_id=?',(item['history_id'],track_id)).fetchone()
                 if previous_history:
@@ -818,7 +825,13 @@ class Worker:
         if not current or current["sha256"] != item["sha256"]:
             raise media.MediaError("conflict", "Input revision is no longer current")
         meta = json.loads(current['metadata'])
-        if job['kind'] in {'apply','publish','publish_sidecars','normalize_audio'} and recording_review.possible_mix(meta,item['sha256']):
+        restoration = item.get(source_title_restore.ITEM) if job['kind'] == 'apply' else None
+        if restoration:
+            self.authorize(job)
+            with db.connect(self.settings.db_path) as connection:
+                source_title_restore.assert_current(connection, current, restoration)
+            item = {**item, 'proposal': source_title_restore.verified_payload(self.settings, current, restoration)}
+        elif job['kind'] in {'apply','publish','publish_sidecars','normalize_audio'} and recording_review.possible_mix(meta,item['sha256']):
             raise media.MediaError('possible_mix_requires_manual_review', 'Составная запись не получает теги отдельной песни; подтвердите тип записи вручную')
         if job['kind'] == 'rollback_ready':
             from . import publication
@@ -908,7 +921,8 @@ class Worker:
                 db.event(conn,'loudness_measured',{'track_id':item['track_id'],'sha256':item['sha256']})
             return {'state':'needs_review','tags':candidate['tags'],'audio_unchanged':True}
         self.authorize(job)
-        provider_policy.require_track(self.settings,current,'cache')
+        policy_row = source_title_restore.unchanged_fields_row(current) if restoration else current
+        provider_policy.require_track(self.settings, policy_row, 'cache')
         backup_dir = self.settings.state_dir / "backups" / item["track_id"] / job["id"]
         commit_announced=False
         def authorize():
@@ -917,12 +931,16 @@ class Worker:
                 self.item_action(job,item,'commit');commit_announced=True
             self.authorize(job)
             if job['kind'] in {'apply','publish'}:
-                latest=db.fetchone(self.settings.db_path,'SELECT sha256,metadata FROM tracks WHERE id=? AND is_current=1',(item['track_id'],))
+                latest=db.fetchone(self.settings.db_path,'SELECT id,sha256,metadata,status FROM tracks WHERE id=? AND is_current=1',(item['track_id'],))
                 if not latest or latest['sha256']!=item['sha256']:
                     raise media.MediaError('conflict','Input revision changed before commit')
-                if recording_review.possible_mix(json.loads(latest['metadata']),item['sha256']):
+                if restoration:
+                    with db.connect(self.settings.db_path) as connection:
+                        source_title_restore.assert_current(connection, latest, restoration)
+                elif recording_review.possible_mix(json.loads(latest['metadata']),item['sha256']):
                     raise media.MediaError('possible_mix_requires_manual_review','Классификация записи изменилась до файлового эффекта')
-            provider_policy.require_track(self.settings,current,'cache')
+            policy_row = source_title_restore.unchanged_fields_row(latest) if restoration else current
+            provider_policy.require_track(self.settings, policy_row, 'cache')
             if job['kind']=='apply':
                 from . import automatic_quality
                 from . import album_gain_policy
@@ -1573,12 +1591,15 @@ class Worker:
                 for journal in directory.glob("*.json") if directory.exists() else []:
                     try:
                         known = db.fetchone(self.settings.db_path,
-                            'SELECT id,after_sha256 FROM history WHERE id=? AND track_id=? AND job_id=? AND kind=?',
+                            'SELECT id,after_sha256,details FROM history WHERE id=? AND track_id=? AND job_id=? AND kind=?',
                             (journal.stem,item['track_id'],job['id'],job['kind']))
                         if known:
-                            self.item_result(job['id'], item['track_id'], 'succeeded', {
+                            result = {
                                 'recovered':True, 'history_id':known['id'], 'operation_id':known['id'],
-                                'sha256':known['after_sha256']})
+                                'sha256':known['after_sha256']}
+                            if item.get(source_title_restore.ITEM):
+                                result[source_title_restore.ITEM] = json.loads(known['details'])[source_title_restore.ITEM]
+                            self.item_result(job['id'], item['track_id'], 'succeeded', result)
                             continue
                         restored = media.recover(journal, self.settings.roots)
                         if restored.get("state") == "committed":
@@ -1590,8 +1611,10 @@ class Worker:
                             if isinstance(audio, str) and media._SHA.fullmatch(audio):
                                 result['audio_identity'] = audio
                             self.persist_mutation(job, item, result)
-                            self.item_result(job['id'], item['track_id'], 'succeeded', {
-                                'recovered':True, 'operation_id':result['operation_id'], 'sha256':result['sha256']})
+                            public_result = {'recovered':True, 'operation_id':result['operation_id'], 'sha256':result['sha256']}
+                            if item.get(source_title_restore.ITEM):
+                                public_result[source_title_restore.ITEM] = result[source_title_restore.ITEM]
+                            self.item_result(job['id'], item['track_id'], 'succeeded', public_result)
                     except Exception as exc:
                         self.item_result(job["id"], item["track_id"], "conflict", self.failure(exc))
             totals = db.fetchone(self.settings.db_path, "SELECT total,completed FROM jobs WHERE id=?", (job["id"],))

@@ -155,6 +155,8 @@ If the catalog is briefly busy after ASR finishes, the worker retries storing th
 
 Recovered Ready publications retain a receipt that the Music relay can verify against committed history.
 The optional delivery process ships as `python -m phonoteka.music_sync`. Update the delivery service's own image when Music is deployed separately so the running module uses publication revision checks. Persistent directory identity tolerates device renumbering while a replaced root or external file edit blocks delivery. See [Music setup and recovery](docs/en/music-delivery.md).
+
+A separate operation restores the exact original FLAC title from verified archive and working revisions. A one-time [Music title correction](docs/en/music-delivery.md#restoring-an-original-title) can update a previously imported copy whose recognition conflict is still open.
 The existing Drive notifier supports both ledger formats and must be upgraded with delivery before identity migration.
 
 Provider cache maintenance processes short catalog batches and skips unchanged provenance records so that editing and review can continue between batches.

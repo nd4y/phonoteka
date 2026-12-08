@@ -26,3 +26,9 @@ The existing NAS-side notifier is also versioned as `phonoteka.drive_notify`. It
 Rollback before another delivery may restore the exact protected configuration and ledger. After new deliveries, retain the new ledger and file history; restoring an old ledger would discard receipts. Stop this service and reconcile forward instead.
 
 Tests cover both identity formats, changed filesystem/directory IDs, renumbered device IDs, missing identity support, symbolic links, unaccepted publications, external edits, an exchange race and process restart after commit. They do not claim physical NAS reboot or phone acceptance.
+
+## Restoring an original title
+
+An owner request to `POST /api/jobs` with kind `apply` and parameter `restore_source_titles` accepts up to 200 track IDs with current `work_sha256` and `source_sha256` values. Collect both SHA-256 values from the files first. The worker reads the single TITLE from the archive FLAC, verifies audio packets and uses the regular backed-up write on the working copy. All other tags, pictures and lyrics are retained. A previously accepted track can use the regular Ready workflow after the previous review is verified and bound to the new revision.
+
+For an existing imported Music copy, run delivery with `--restore-seed-titles <request.json> --seed-ledger <initial-ledger.json>` using the same owner, root and ledger. Use the original import ledger and the exact settled job receipt. A `music-seed-title-restore-v1` request contains `initial_ledger_sha256` and up to 50 items with `track_id`, `job_id`, `work_sha256`, `path` and `seed_sha256`. The operation checks the open recognition conflict, unchanged path and seed SHA-256, and the continuity of all other file contents. The displaced copy is retained in delivery history. The regular writer lock must be available.
