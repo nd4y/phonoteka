@@ -24,7 +24,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from urllib.parse import urlsplit
 
 from . import __version__, db, security, cue, reports, intake, youtube, job_activity, field_policy, media, provider_policy, comparison, lyrics_review
-from . import enrichment_gaps, lyrics_document, review_queue
+from . import enrichment_gaps, lyrics_document, review_queue, source_title_restore
 from . import media_slots
 from . import artwork
 from .lyrics_document import DocumentEdit as LyricsDocumentEdit
@@ -770,7 +770,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/jobs", status_code=202)
     def create_job(request: Request, body: JobInput):
-        active = security.require_session(request, settings, True, owner_only=body.kind in {'rollback_ready', 'publish_sidecars'})
+        restoring_titles = source_title_restore.PARAM in body.params
+        active = security.require_session(request, settings, True,
+                                          owner_only=restoring_titles or body.kind in {'rollback_ready', 'publish_sidecars'})
         automation.check_job(active,body.kind)
         if db.setting(settings.db_path,'recovery_required','false')=='true' and body.kind not in {'scan','audit'}:
             raise security.error(409,'recovery_required','После восстановления доступны только сканирование и аудит до сверки администратором')
@@ -789,8 +791,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise security.error(409, 'idempotency_conflict', 'Этот ключ уже использован для другого запроса')
                 existing = dict(conn.execute('SELECT * FROM jobs WHERE id=?', (previous['job_id'],)).fetchone())
                 return public_job(settings, existing)
-        if set(body.params) - {"proposal_id", "history_id", "expected_ready_sha256", "allow_incomplete", "exception_reason", "scope", "language", "generation", "youtube_lookup", "youtube_search", "release_id", "plan_id", "acceptance_mode", "release_review_id", "release_review_version", "publication_plan_id", "folder", "layout", "review_tokens", "release_search", "cover_only", "field_tokens", "publish_confirmed", "reconcile_root", "scan_mode"}:
+        if set(body.params) - {"proposal_id", "history_id", "expected_ready_sha256", "allow_incomplete", "exception_reason", "scope", "language", "generation", "youtube_lookup", "youtube_search", "release_id", "plan_id", "acceptance_mode", "release_review_id", "release_review_version", "publication_plan_id", "folder", "layout", "review_tokens", "release_search", "cover_only", "field_tokens", "publish_confirmed", "reconcile_root", "scan_mode", source_title_restore.PARAM}:
             raise security.error(422, "invalid_params", "Неизвестный параметр задания")
+        title_restorations = {}
+        if restoring_titles:
+            try:
+                title_restorations = source_title_restore.request_members(body.kind, body.params, body.track_ids)
+            except media.MediaError as exc:
+                raise security.error(422, exc.code, exc.message) from exc
         if 'scan_mode' in body.params and (body.kind != 'scan' or 'reconcile_root' in body.params
                 or body.params['scan_mode'] not in ('incremental', 'full')):
             raise security.error(422, 'invalid_scan_mode', 'Режим сканирования: incremental или full')
@@ -976,7 +984,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         not enrichment_gaps.matches_music_gap(track['metadata'], track['sha256'], gap_filter)):
                     continue
                 meta = json.loads(track['metadata'])
-                if body.kind in {'apply','publish','publish_sidecars','normalize_audio'} and recording_review.possible_mix(meta,track['sha256']):
+                if (body.kind in {'apply','publish','publish_sidecars','normalize_audio'}
+                        and track_id not in title_restorations and recording_review.possible_mix(meta,track['sha256'])):
                     raise security.error(409,'possible_mix_requires_manual_review','Составная запись не получает теги отдельной песни; подтвердите тип записи вручную')
                 if body.kind=='normalize_audio':
                     from . import derivatives
@@ -1016,7 +1025,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         raise security.error(409, exc.code, exc.message) from exc
                 if body.kind in {'transcribe','align'}:
                     review_queue.freeze_inference(conn, track, item, body.kind, body.params, bool(review_tokens))
-                if body.kind == "apply":
+                if track_id in title_restorations:
+                    try:
+                        item[source_title_restore.ITEM] = source_title_restore.freeze(conn, track, title_restorations[track_id])
+                    except media.MediaError as exc:
+                        raise security.error(412 if exc.code == 'revision_conflict' else 409,
+                                             exc.code, exc.message, file_id=track_id) from exc
+                    item['proposal'] = {}
+                    item['acceptance_mode'] = 'manual'
+                elif body.kind == "apply":
                     if body.params.get('acceptance_mode') == 'confirmed_fields':
                         try:
                             item.update(confirmed_fields.freeze(settings, conn, track, active, body.params['field_tokens'][track_id]))

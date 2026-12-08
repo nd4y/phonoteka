@@ -358,6 +358,8 @@ class Delivery:
         record = {"path": pending["path"], "sha256": pending["after"], "publication_id": pending["publication_id"],
                   "job_id": pending["job_id"], "delivered_at": time.time(),
                   "backup": pending["staged"] if pending["before"] else None}
+        if "effect" in pending:
+            record["effect"] = pending["effect"]
         receipts = self.state_dir / "receipts"
         media._make_directory(receipts)
         media._journal(receipts / (Path(pending["staged"]).stem + ".json"), {
@@ -458,9 +460,15 @@ class Delivery:
         if self.target(relative) != target or stamp(target) != target_stamp:
             self.hold(approved.track_id, approved.sha256, "music_changed_during_copy", target, pending)
             return
+        self.commit_staged(pending, target, staged, target_stamp, staged_stamp)
+
+    def commit_staged(self, pending, target, staged, target_stamp, staged_stamp):
+        """Journal an already verified stage and retain the displaced Music inode."""
+        before, after = pending['before'], pending['after']
         pending["phase"] = "ready"
         pending["after_inode"] = staged_stamp[:2]
         pending["before_inode"] = target_stamp[:2] if target_stamp else None
+        self.state['pending'] = pending
         self.save()
         if before:
             exchange(staged, target)
@@ -468,16 +476,16 @@ class Delivery:
             media._replace(staged, target, no_replace=True)
         actual_after, after_stamp = stable_hash(target)
         displaced, backup_stamp = stable_hash(staged)
-        if (actual_after != approved.sha256 or displaced != before
+        if (actual_after != after or displaced != before
                 or (after_stamp[:2] if after_stamp else None) != pending["after_inode"]
                 or (backup_stamp[:2] if backup_stamp else None) != pending["before_inode"]):
             # Restore the concurrent writer's displaced file when our new bytes
             # still occupy the target. Both inodes survive even a second race.
-            if before and displaced is not None and actual_after == approved.sha256:
+            if before and displaced is not None and actual_after == after:
                 exchange(staged, target)
                 media._sync_directory(target.parent)
                 media._sync_directory(self.stage)
-            self.hold(approved.track_id, approved.sha256, "music_changed_during_commit", target, pending)
+            self.hold(pending['track_id'], after, "music_changed_during_commit", target, pending)
             return
         sync_music_file(target, pending["after_inode"])
         media._sync_directory(target.parent)
@@ -627,12 +635,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("/opt/music-sync/config.json"))
     parser.add_argument("--state", type=Path, default=Path("/sync-state"))
-    parser.add_argument("--once", action="store_true")
-    parser.add_argument("--health", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--health", action="store_true")
+    mode.add_argument("--restore-seed-titles", type=Path, metavar="REQUEST")
+    parser.add_argument("--seed-ledger", type=Path, metavar="INITIAL_LEDGER")
     args = parser.parse_args()
+    if bool(args.restore_seed_titles) != bool(args.seed_ledger):
+        parser.error("--restore-seed-titles and --seed-ledger must be supplied together")
     if args.health:
         return 0 if delivery_healthy(args.state) else 1
-    if not args.once and runtime_directory() is None:
+    if not args.once and not args.restore_seed_titles and runtime_directory() is None:
         parser.error("PHONOTEKA_RUNTIME_DIR is required for event delivery")
     config = read_json(args.config)
     os.nice(12)
@@ -642,6 +655,11 @@ def main():
         base_url=config["api_url"], timeout=15, trust_env=False, follow_redirects=False,
     ) as client:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.restore_seed_titles:
+            from phonoteka.music_seed_title import restore
+            summary = restore(Delivery(config, args.state, client), args.restore_seed_titles, args.seed_ledger)
+            print(json.dumps(summary), flush=True)
+            return 0
         return run_delivery(config, args.state, client, once=args.once)
 
 
