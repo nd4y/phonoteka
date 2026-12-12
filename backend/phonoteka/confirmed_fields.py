@@ -62,6 +62,10 @@ def permitted(conn, candidate, operations=('cache', 'embed')):
             and all(provider_policy._allowed(conn, usage, operation) for operation in operations))
 
 
+def has_recording_conflict(analysis):
+    return any(analysis.get(key) for key in ('possible_mix', 'multiple_recordings', 'critical_conflicts', 'unresolved_conflicts'))
+
+
 def recording(conn, analysis, metadata):
     candidates = analysis.get('candidates', [])
     fps = [c for c in candidates if c.get('identification') == 'audio_fingerprint'
@@ -125,7 +129,7 @@ def recording(conn, analysis, metadata):
 
 def tagged_artwork_recordings(conn, metadata, analysis):
     ref = embedded_recording_id(metadata)
-    if not ref or any(analysis.get(k) for k in ('possible_mix', 'multiple_recordings', 'critical_conflicts', 'unresolved_conflicts')):
+    if not ref or has_recording_conflict(analysis):
         return []
     tags = metadata['tags']
     def agrees(candidate):
@@ -232,7 +236,7 @@ def evaluate(settings, conn, row, active, *, busy=None, retired=None):
         blocked.append('audio_audit_required')
     if input_readiness.describe(metadata, grace_seconds=settings.input_grace_seconds)['state'] != 'ready':
         blocked.append('input_stabilizing')
-    if analysis.get('possible_mix') or analysis.get('critical_conflicts') or analysis.get('unresolved_conflicts'):
+    if has_recording_conflict(analysis):
         blocked.append('recording_conflict')
     if field_policy.stale_fields(settings, row, policy): blocked.append('field_lock_stale')
     matches, fingerprints, identity_error = recording(conn, analysis, metadata) if not blocked else ([], [], blocked[0])

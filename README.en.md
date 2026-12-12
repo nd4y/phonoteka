@@ -1,5 +1,7 @@
 # phonoteka
 
+In the missing-data report, retry a skipped timing check using an existing audio transcript. The check leaves the audio files unchanged.
+
 The processing screen stops refreshing when there is no work to observe. The ASR queue wakes when a new job is committed. Music delivery wakes when a Ready publication or its rollback settles.
 
 In a completed folder report, the missing-data check compares lyric timing line by line, checks instrumental performances and finds front covers for the exact release.

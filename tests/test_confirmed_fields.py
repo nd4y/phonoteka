@@ -101,6 +101,18 @@ def test_metadata_plan_works_with_unvalidated_partial_asr_and_redacts_private_co
     assert client.get('/api/automatic-quality/profile').json()['enabled'] is False
 
 
+def test_multiple_recordings_blocks_preparation_and_previously_confirmed_fields(library):
+    cfg, client, headers, tid, sha, path = library
+    original = plan(client)
+    assert original['ready']
+    update_analysis(cfg, tid, lambda a: a.update(multiple_recordings=True, possible_mix=False))
+    blocked = plan(client)
+    assert 'recording_conflict' in blocked['blocked']
+    assert not blocked['ready'] and not blocked['changes'] and blocked['preparation'] is None
+    assert enqueue(client, headers, original).status_code == 409
+    assert media.sha256_file(path) == sha
+
+
 def test_actual_bulk_write_preserves_audio_draft_private_tags_and_native_rollback(library):
     cfg, client, headers, tid, sha, path = library
     source_sha = media.sha256_file(cfg.source_root/path.name)

@@ -293,7 +293,7 @@ def candidate(settings, conn, row, active, result, connection=None):
         return None
     saved = conn.execute('SELECT * FROM analyses WHERE track_id=?', (row['id'],)).fetchone()
     analysis = json.loads(saved['payload']) if saved and saved['input_sha256'] == row['sha256'] else {}
-    if analysis.get('possible_mix') or analysis.get('critical_conflicts') or analysis.get('unresolved_conflicts'):
+    if fields.has_recording_conflict(analysis):
         return None
     matches, fingerprints, error = fields.recording(conn, analysis, metadata)
     if error in {'recording_conflict', 'recording_incomplete'}:

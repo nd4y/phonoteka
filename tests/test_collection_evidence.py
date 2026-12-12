@@ -324,6 +324,157 @@ def test_v2_report_backfills_omitted_groups_and_files_from_original_scan_only(re
     assert result['retryable'] == 0 and media.sha256_file(path) == sha
 
 
+def _expired_reference_with_words(conn, tid, sha):
+    analysis = json.loads(conn.execute('SELECT payload FROM analyses WHERE track_id=?', (tid,)).fetchone()[0])
+    # Reproduce normal content expiry. No prior alignment or cached words from LRCLIB remain.
+    analysis['candidates'][0]['usage']['acquired_at'] = 1
+    analysis = evidence.provider_policy.prepare_analysis(conn, analysis, register=False)
+    candidate, = analysis['candidates']
+    assert candidate['transient_only'] and 'lrc' not in candidate
+    analysis['asr'] = {'input_sha256': sha, 'remote_job_id': 'independent-words', 'engine': 'gigaam',
+                       'language': 'ru', 'word_probabilities': False, 'words': [
+                           {'word': 'тихая', 'start': .1, 'end': .3}, {'word': 'река', 'start': .3, 'end': .6}]}
+    return analysis
+
+
+def _save_word_receipt(conn, tid, sha):
+    job, stamp = str(uuid.uuid4()), db.utcnow()
+    conn.execute("""INSERT INTO jobs(id,kind,state,stage,payload,total,created_at,updated_at)
+                    VALUES(?,'transcribe','succeeded','completed',?,1,?,?)""",
+                 (job, db.encode({'items': [{'track_id': tid, 'sha256': sha}]}), stamp, stamp))
+    conn.execute('INSERT INTO job_items VALUES(?,?,?,?)',
+                 (job, tid, 'succeeded', db.encode({'inference_job_id': 'independent-words'})))
+
+
+@pytest.mark.parametrize('prior', ['cover', 'skipped'])
+def test_v3_retry_checks_only_omitted_timing_with_bound_words_and_original_permission(report, monkeypatch, prior):
+    cfg, client, headers, tid, sha, path, base = report
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    identity = client.post(url, headers=headers).json()['job_id']
+    drain(cfg)
+    original = {'group': prior, 'outcome': 'no_front' if prior == 'cover' else 'no_evidence', 'revision': sha}
+    with db.transaction(cfg.db_path) as conn:
+        if prior == 'skipped':
+            conn.execute("""UPDATE tracks SET metadata=json_set(metadata,'$.has_art',1,'$.tags.album','Collection')
+                            WHERE id=?""", (tid,))
+        conn.execute("UPDATE jobs SET payload=json_set(payload,'$.evidence_version',3) WHERE id=?", (identity,))
+        conn.execute('UPDATE job_items SET result=? WHERE job_id=? AND item_key=?',
+                     (db.encode(original), identity, tid))
+        analysis = _expired_reference_with_words(conn, tid, sha)
+        conn.execute('UPDATE analyses SET payload=? WHERE track_id=?', (db.encode(analysis), tid))
+    # A transcript alone does not prove which audio the worker transcribed.
+    assert client.get(url).json()['retryable'] == 0
+    with db.transaction(cfg.db_path) as conn:
+        _save_word_receipt(conn, tid, sha)
+        conn.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',
+                     ('track_field_policy:' + tid, db.encode({'version': 1, 'locks': {'lrc': {}}})))
+    assert client.get(url).json()['retryable'] == 0
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute('UPDATE settings SET value=? WHERE key=?',
+                     (db.encode({'version': 2, 'locks': {}}), 'track_field_policy:' + tid))
+        conn.execute("""UPDATE analyses SET payload=json_set(payload,'$.candidates[0].usage.candidate_id',
+                        'lrclib:999') WHERE track_id=?""", (tid,))
+    assert client.post(url + '/retry?expected_round=0', headers=headers).status_code == 409
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute('UPDATE analyses SET payload=? WHERE track_id=?', (db.encode(analysis), tid))
+    calls = []
+
+    async def fresh(self, provider, address, params=None):
+        calls.append((provider, address))
+        return {'id': 123, 'trackName': 'Original', 'artistName': 'Artist', 'duration': 2,
+                'instrumental': False, 'syncedLyrics': '[00:00.10]Тихая река\n[00:01.20]Синие волны'}
+
+    monkeypatch.setattr(evidence.Providers, 'get', fresh)
+    assert client.get(url).json()['retryable'] == 1
+    first = client.post(url + '/retry?expected_round=0', headers=headers)
+    assert first.status_code == 202 and first.json()['job_id'] == identity
+    assert client.post(url + '/retry?expected_round=0', headers=headers).json() == first.json()
+    drain(replace(cfg, external_metadata=True))
+    page = client.get(url + '?group=timing').json()
+    assert page['state'] == 'succeeded' and page['completed'] == page['total'] == 1
+    expected = {'timing': {'partial': 1}}
+    if prior == 'cover':
+        expected['cover'] = {'no_front': 1}
+    assert page['counts'] == expected
+    assert page['items'][0]['timing']['anchored'] == 1
+    assert page['retryable'] == 0 and client.post(url + '/retry?expected_round=1', headers=headers).status_code == 409
+    assert calls == [('lrclib', 'https://lrclib.net/api/get/123')]
+    assert media.sha256_file(path) == sha and not client.get('/api/tracks/' + tid).json().get('lrc')
+
+
+@pytest.mark.parametrize('change', ['before', 'during'])
+def test_transcript_retry_cannot_switch_reference_or_classify_an_instrumental(report, monkeypatch, change):
+    cfg, client, headers, tid, sha, path, base = report
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    identity = client.post(url, headers=headers).json()['job_id']
+    drain(cfg)
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute("UPDATE jobs SET payload=json_set(payload,'$.evidence_version',3) WHERE id=?", (identity,))
+        original = {'group': 'cover', 'outcome': 'no_front', 'revision': sha}
+        conn.execute('UPDATE job_items SET result=? WHERE job_id=? AND item_key=?',
+                     (db.encode(original), identity, tid))
+        analysis = _expired_reference_with_words(conn, tid, sha)
+        conn.execute('UPDATE analyses SET payload=? WHERE track_id=?', (db.encode(analysis), tid))
+        _save_word_receipt(conn, tid, sha)
+    assert client.post(url + '/retry?expected_round=0', headers=headers).status_code == 202
+
+    def replace_candidate():
+        candidate = analysis['candidates'][0]
+        candidate['id'] = candidate['usage']['candidate_id'] = 'lrclib:456'
+        candidate['instrumental_claim'] = change == 'before'
+        with db.transaction(cfg.db_path) as conn:
+            conn.execute('UPDATE analyses SET payload=? WHERE track_id=?', (db.encode(analysis), tid))
+
+    calls = []
+    if change == 'before':
+        replace_candidate()
+
+    async def fetch(self, provider, address, params=None):
+        calls.append(address)
+        replace_candidate()
+        return {'id': 123, 'trackName': 'Original', 'artistName': 'Artist', 'duration': 2,
+                'instrumental': False, 'syncedLyrics': '[00:00.10]Тихая река\n[00:01.20]Синие волны'}
+
+    monkeypatch.setattr(evidence.Providers, 'get', fetch)
+    drain(replace(cfg, external_metadata=True))
+    page = client.get(url + '?group=timing').json()
+    assert page['counts'] == {'cover': {'no_front': 1}, 'timing': {'evidence_changed': 1}}
+    assert calls == ([] if change == 'before' else ['https://lrclib.net/api/get/123'])
+    assert media.sha256_file(path) == sha
+
+
+def test_v3_retry_adds_missing_album_item_only_if_bound_to_original_scan(report):
+    cfg, client, headers, tid, sha, path, base = report
+    url = base.removesuffix('audio-check') + 'evidence'
+    allow_folder_check(cfg)
+    identity = client.post(url, headers=headers).json()['job_id']
+    drain(cfg)
+    omitted = str(uuid.uuid4())
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute("UPDATE jobs SET payload=json_set(payload,'$.evidence_version',3) WHERE id=?", (identity,))
+        scan_page = 'fill_page:' + preparation.load(conn)['scan_id'] + ':0'
+        meta = json.loads(conn.execute('SELECT metadata FROM tracks WHERE id=?', (tid,)).fetchone()[0])
+        meta['has_art'] = True
+        assert set(enrichment_gaps.missing_fields(meta)) == {'album', 'synced_lyrics'}
+        stamp = db.utcnow()
+        conn.execute('INSERT INTO tracks(id,relative_path,sha256,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+                     (omitted, 'omitted.flac', sha, db.encode(meta), stamp, stamp))
+        analysis = _expired_reference_with_words(conn, tid, sha)
+        conn.execute('INSERT INTO analyses(track_id,input_sha256,payload,updated_at) VALUES(?,?,?,?)',
+                     (omitted, sha, db.encode(analysis), stamp))
+        _save_word_receipt(conn, omitted, sha)
+    assert client.get(url).json()['retryable'] == 0
+    with db.transaction(cfg.db_path) as conn:
+        conn.execute('UPDATE settings SET value=? WHERE key=?', (db.encode([[tid, sha], [omitted, sha]]), scan_page))
+    assert client.get(url).json()['retryable'] == 1
+    assert client.post(url + '/retry?expected_round=0', headers=headers).status_code == 202
+    frozen = json.loads(db.fetchone(cfg.db_path, 'SELECT payload FROM jobs WHERE id=?', (identity,))['payload'])
+    assert [item['track_id'] for item in frozen['items']] == [tid, omitted]
+    assert client.get(url).json()['completed'] == 1 and media.sha256_file(path) == sha
+
+
 def test_redacted_fingerprint_can_neither_identify_nor_contradict_on_missing_tags(monkeypatch):
     monkeypatch.setattr(evidence.fields,'recording',lambda *args:([],[],'recording_unconfirmed'))
     meta={'duration':120,'tags':{'title':'Song','artist':'Artist','musicbrainz_trackid':ED}}
