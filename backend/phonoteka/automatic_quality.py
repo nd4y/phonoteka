@@ -270,6 +270,13 @@ def evaluate(settings, conn, row, proposal, active):
         if not independent['valid'] or independent['token_recall'] < config['minimum_independent_token_recall'] or independent['order_recall'] < config['minimum_independent_order_recall']:
             reasons.append('independent_asr_contradiction')
     if payload.get('lrc') is not None:
+        lyric_id = payload.get('field_sources', {}).get('lrc', {}).get('candidate_id')
+        lyric_sources = [lyric_id, *(u.get('candidate_id') for u in analysis.get('alignment_usage', [])
+                                    if isinstance(u, dict))]
+        if any(candidate.get('search_incomplete') and
+               (candidate.get('id') in lyric_sources or candidate.get('lrc') == payload['lrc'])
+               for candidate in analysis.get('candidates', []) if isinstance(candidate, dict)):
+            blocked.append('lyrics_search_incomplete')
         try:
             draft = lyrics_document.payload_document(conn, row, payload)
             lines = draft['lines']; accepted = review['lines']

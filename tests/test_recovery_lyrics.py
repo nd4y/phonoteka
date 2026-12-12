@@ -103,6 +103,13 @@ def test_changed_content_under_same_id_marks_entire_set_incomplete():
     assert len(result) == 2 and all(r['search_incomplete'] == 'reference_changed' for r in result)
 
 
+def test_later_full_page_cannot_hide_a_reference_conflict():
+    provider = Catalogue(row(1), None, [row(1, syncedLyrics='[00:02]other timing')],
+                         [row(n + 2) for n in range(20)], [])
+    result = asyncio.run(provider.lyrics(QUERY, 100, recovery_ids=[1]))
+    assert result and all(r['search_incomplete'] == 'reference_changed' for r in result)
+
+
 @pytest.mark.parametrize('count', [20, 21])
 def test_possible_or_definite_page_truncation_preserves_a_warning(count):
     provider = Catalogue(None, [row(n + 1) for n in range(count)], [], [])
