@@ -115,6 +115,7 @@ def test_automatic_gate_requires_stable_intake_even_after_hypothetical_pilot(set
 
 
 @pytest.mark.parametrize(('mutation', 'expected'), [
+    (lambda data: data['candidates'][2].update(search_incomplete='search_truncated'), 'lyrics_search_incomplete'),
     (lambda data: data.pop('alignment_usage'), 'alignment_dependency_stale'),
     (lambda data: data['asr'].update(text='completely unrelated alien words and different content'), 'independent_asr_contradiction'),
     (lambda data: data['alignment']['lines'][0].update(start_ms=None, end_ms=None, state='unaligned'), 'complete_reliable_timings_required'),

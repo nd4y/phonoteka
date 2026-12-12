@@ -111,6 +111,14 @@ def binding(row, saved, groups):
     return fields.digest([row['id'], row['sha256'], row['metadata'], saved['updated_at'], saved['payload'], groups])
 
 
+def limited_retry(part):
+    # The first version collapsed full pages and transport errors to one
+    # outcome. A previous stronger comparison could also hide its error code.
+    return (part.get('recovery_checked') is True and not part.get('limited_checked')
+            and (part.get('outcome') == 'source_unavailable' and part.get('code') == 'incomplete_search'
+                 or part.get('recovery_code') == 'source_unavailable'))
+
+
 def plan(conn, settings, job, payload, artist):
     if (job['state'] not in ('succeeded', 'completed_with_errors') or job['cancel_requested']
             or payload.get('pause_requested') or not settings.external_metadata):
@@ -118,10 +126,15 @@ def plan(conn, settings, job, payload, artist):
     exclude = normalized(artist.strip())
     if artist.strip() and not exclude:
         raise security.error(422, 'invalid_artist', 'Укажите имя исполнителя.')
+    prior = payload.get('recovery')
+    if prior:
+        if exclude and exclude != prior['exclude']:
+            raise security.error(409, 'preparation_stale', 'Повтор сохраняет исходное исключение исполнителя.')
+        exclude = prior['exclude']
     ignored = fields.active_tracks(conn) | set(catalog_sources.completed_sources(conn))
     frozen = {i['track_id']: i for i in payload['items']}
     choices = {}
-    if not payload.get('recovery'):
+    if not prior or not prior.get('limited_pass'):
         rows = conn.execute("""SELECT t.*,a.payload,a.updated_at as analysis_time,i.result FROM job_items i
             JOIN tracks t ON t.id=i.item_key AND t.is_current=1 AND t.sha256=json_extract(i.result,'$.revision')
             JOIN analyses a ON a.track_id=t.id AND a.input_sha256=t.sha256
@@ -131,7 +144,13 @@ def plan(conn, settings, job, payload, artist):
             if key in ignored or frozen.get(key, {}).get('sha256') != row['sha256']:
                 continue
             previous = {v['group']: v for v in ev.receipts(json.loads(row['result']))}
+            if prior and ('timing' not in frozen[key].get('recovery', {}).get('groups', [])
+                          or previous.get('timing', {}).get('revision') != row['sha256']
+                          or not limited_retry(previous.get('timing', {}))):
+                continue
             groups = select(conn, row, json.loads(row['metadata']), json.loads(row['payload']), previous, exclude)
+            if prior:
+                groups = {k:v for k,v in groups.items() if k == 'timing'}
             if groups:
                 try:
                     provider_policy.require_track(settings, row, 'derived_analysis', conn=conn)
@@ -139,6 +158,8 @@ def plan(conn, settings, job, payload, artist):
                     continue
                 saved = {'updated_at': row['analysis_time'], 'payload': row['payload']}
                 choices[key] = {'groups': sorted(groups), 'binding': binding(row, saved, groups)}
+                if prior:
+                    choices[key]['limited_pass'] = True
     current = payload.get('review_round', 0)
     return {'tracks': len(choices), 'albums': sum('cover' in v['groups'] for v in choices.values()),
             'timings': sum('timing' in v['groups'] for v in choices.values()), 'round': current,
@@ -157,7 +178,9 @@ def submit(conn, settings, job, payload, selection):
         if key in choices:
             item['recovery'] = choices[key]
             conn.execute("UPDATE job_items SET state='deferred' WHERE job_id=? AND item_key=?", (job['id'], key))
-    payload.update(recovery={'token': selection.token, 'exclude': normalized(selection.exclude_artist.strip())},
+    prior = payload.get('recovery')
+    payload.update(recovery={'token': selection.token, 'limited_pass':bool(prior),
+                             'exclude': prior['exclude'] if prior else normalized(selection.exclude_artist.strip())},
                    review_round=selection.round+1, evidence_deadline=time.time()+3600)
     payload.pop('retry_at', None)
     conn.execute("""UPDATE jobs SET state='queued',stage='pending',completed=completed-?,updated_at=?,
@@ -180,13 +203,16 @@ def inspect(conn, settings, job, item):
     previous = previous_parts(conn, job, item)
     chosen = item['recovery']
     ignored = json.loads(job['payload'])['recovery']['exclude']
-    pending = [k for k in chosen['groups'] if not previous.get(k,{}).get('recovery_checked')]
+    marker = 'limited_checked' if chosen.get('limited_pass') else 'recovery_checked'
+    pending = [k for k in chosen['groups'] if not previous.get(k,{}).get(marker)]
     if not pending:
         return previous, None
     if (not saved or row['id'] in catalog_sources.completed_sources(conn)
             or row['id'] in fields.active_tracks(conn, job['id'])):
         return previous, None
     current = select(conn, row, meta, analysis, previous, ignored)
+    if chosen.get('limited_pass'):
+        current = {k:v for k,v in current.items() if k == 'timing'}
     if sorted(current) != chosen['groups'] or binding(row, saved, current) != chosen['binding']:
         return previous, None
     try:
@@ -205,8 +231,21 @@ def start_snapshot(settings, job, item):
 def timing_result(conn, row, meta, analysis, options):
     if not options:
         return {'outcome':'reference_missing'}, []
-    if any(c.get('search_incomplete') for c in options):
+    incomplete = {c.get('search_incomplete') for c in options if c.get('search_incomplete')}
+    if incomplete and incomplete != {'search_truncated'}:
         return {'outcome':'source_unavailable', 'code':'incomplete_search'}, []
+    result, choices = compare_options(conn, row, meta, analysis, options)
+    if incomplete:
+        # A full search page supplies positive evidence only. Other versions
+        # may exist, so never infer uniqueness or absence from these rows.
+        if result['outcome'] == 'reference_conflict':
+            return {**result, 'code':'search_truncated'}, []
+        result.update(outcome='limited_reference' if choices else 'limited_search', code='search_truncated')
+        choices = [{**c, 'search_incomplete':'search_truncated','timing_verified':False} for c in choices]
+    return result, choices
+
+
+def compare_options(conn, row, meta, analysis, options):
     exact = [c for c in options if (c.get('match') or {}).get('state') == 'matching_metadata']
     if not exact:
         invalid = any(set(c['match']['reasons']) & {'invalid_lyrics','lyrics_out_of_range'} for c in options)
@@ -333,7 +372,7 @@ def choose_prior(previous, fresh):
     def rank(check):
         return (check.get('coverage',0), check.get('anchored',0), -(check.get('median_ms') or 0))
     if old and (not detail or rank(detail) < rank(old)):
-        if fresh.get('outcome') == 'reference_conflict':
+        if fresh.get('outcome') in ('reference_conflict', 'limited_reference'):
             return {**fresh, 'timing':old}
         return {**previous,'recovery_code':fresh['outcome']}
     return fresh
@@ -355,11 +394,14 @@ def commit(settings, job, item, responses, errors, authorize):
         previous, snapshot = inspect(conn, settings, job, item)
         parts = {k:dict(v) for k,v in previous.items()}
         if not snapshot:
+            marker = 'limited_checked' if item['recovery'].get('limited_pass') else 'recovery_checked'
             for group in item['recovery']['groups']:
-                if parts.get(group,{}).get('recovery_checked'):
+                if parts.get(group,{}).get(marker):
                     continue
                 part = parts.setdefault(group, {'group':group,'outcome':'evidence_changed','revision':item['sha256']})
                 part.update(recovery_code='evidence_changed',recovery_checked=True)
+                if group == 'timing':
+                    part['limited_checked'] = True
             return ev.pack_receipts(list(parts.values()))
         row,meta,analysis,pending = snapshot
         mutated = False
@@ -384,6 +426,8 @@ def commit(settings, job, item, responses, errors, authorize):
                 result = {'outcome':state}
             parts[group] = {**choose_prior(previous.get(group),result), 'group':group,
                             'revision':item['sha256'],'recovery_checked':True}
+            if group == 'timing':
+                parts[group]['limited_checked'] = True
         if mutated:
             conn.execute('UPDATE analyses SET payload=?,updated_at=? WHERE track_id=? AND input_sha256=?',
                          (db.encode(analysis),db.utcnow(),row['id'],row['sha256']))

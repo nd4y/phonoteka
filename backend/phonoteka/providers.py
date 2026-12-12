@@ -553,7 +553,7 @@ class Providers:
                 rows = response[:20]
                 if len(response) >= 20:
                     # A full page may conceal another edition or vocal version.
-                    incomplete = 'search_truncated'
+                    incomplete = incomplete or 'search_truncated'
             else:
                 rows = [response]
             for row in rows:
@@ -566,7 +566,7 @@ class Providers:
                 if key in candidates and candidates[key] != candidate:
                     incomplete = 'reference_changed'
                 elif key not in candidates and len(candidates) >= 32:
-                    incomplete = 'search_truncated'
+                    incomplete = incomplete or 'search_truncated'
                 else:
                     candidates[key] = candidate
         if incomplete:

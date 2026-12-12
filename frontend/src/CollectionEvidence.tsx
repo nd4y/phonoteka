@@ -69,8 +69,11 @@ const labels: Record<string, string> = {
   invalid_cover: "Изображение из каталога не удалось прочитать",
   cover_conflict: "Найдены разные обложки",
   field_locked: "Поле закреплено",
-  source_unavailable: "Источник не ответил",
+  source_unavailable: "Не удалось получить полный ответ источника",
   incomplete_search: "Источник вернул неполные результаты поиска",
+  search_truncated: "LRCLIB заполнил страницу результатов. В каталоге могут быть и другие версии.",
+  limited_reference: "В неполной выдаче найден текст для сверки",
+  limited_search: "Среди показанных вариантов нет точного совпадения",
   source_disabled: "Внешний поиск выключен",
   edition_changed: "Издание изменилось",
   evidence_changed: "Данные изменились",
@@ -133,6 +136,32 @@ function settled(report: Pick<Report, "state">) {
   return ["succeeded", "completed_with_errors"].includes(report.state);
 }
 
+function currentPlan(report: Pick<Report, "round" | "recovery">, plan: Preview) {
+  if (plan.round !== (report.round ?? 0)) return false;
+  if (plan.kind === "changes") return !!report.recovery;
+  return !report.recovery || (plan.albums === 0 && plan.timings === plan.tracks);
+}
+
+function searchSummary(plan: Plan, retry: boolean) {
+  if (retry) {
+    if (!plan.tracks) return "Файлов для повторного поиска текстов сейчас нет.";
+    return (
+      <>
+        Файлов для повторного поиска текстов - {plan.tracks}. Проверим только неудачные запросы.
+        Прежний фильтр исполнителя сохранится. Альбомы и обложки повторно не проверяются. Варианты
+        из неполной выдачи LRCLIB доступны только для сверки. Поиск не меняет файлы.
+      </>
+    );
+  }
+  if (!plan.tracks) return "Дополнительных проверок по каталогам сейчас нет.";
+  return (
+    <>
+      Всего файлов для уточнения - {plan.tracks}. Альбомы и обложки - {plan.albums}, таймкоды -{" "}
+      {plan.timings}. Один файл может входить в обе группы. Поиск не меняет файлы.
+    </>
+  );
+}
+
 export function RecoveryActions({
   report,
   preview,
@@ -147,21 +176,14 @@ export function RecoveryActions({
   onDismiss: () => void;
 }) {
   if (!settled(report)) return null;
-  const plan = preview?.round === (report.round ?? 0) ? preview : null;
-  if (plan?.kind === "search" || (plan?.kind === "changes" && report.recovery)) {
+  const plan = preview && currentPlan(report, preview) ? preview : null;
+  if (plan) {
     const count = plan.kind === "search" ? plan.tracks : Object.keys(plan.tokens).length;
     return (
       <div>
         <p role="status">
           {plan.kind === "search" ? (
-            count ? (
-              <>
-                Всего файлов для уточнения - {count}. Альбомы и обложки - {plan.albums}, таймкоды -{" "}
-                {plan.timings}. Один файл может входить в обе группы. Поиск не меняет файлы.
-              </>
-            ) : (
-              "Дополнительных проверок по каталогам сейчас нет."
-            )
+            searchSummary(plan, !!report.recovery)
           ) : count ? (
             <>
               Файлов к записи - {count}. Альбомы - {plan.albums}, обложки - {plan.covers}. После
@@ -193,7 +215,7 @@ export function RecoveryActions({
   return (
     <div className="button-row">
       <button className="button secondary" disabled={busy} onClick={() => onAction("plan")}>
-        Найти пропущенные данные
+        {report.recovery ? "Показать план повторного поиска текстов" : "Найти пропущенные данные"}
       </button>
       {report.recovery && (
         <button className="button secondary" disabled={busy} onClick={() => onAction("preview")}>
@@ -229,7 +251,7 @@ export function CollectionEvidence({ id }: { id: string }) {
         setReport(next);
         setPage(pageKey);
         setPreview((previous) =>
-          settled(next) && previous?.round === (next.round ?? 0) ? previous : null,
+          settled(next) && previous && currentPlan(next, previous) ? previous : null,
         );
         setError("");
       } catch (e) {
@@ -246,6 +268,7 @@ export function CollectionEvidence({ id }: { id: string }) {
   async function act(action: Action = "check") {
     if (!report || !currentPage || busy || error) return;
     const round = report.round ?? 0;
+    const artist = report.recovery ? "" : excludeArtist;
     if (action !== "check" && !settled(report)) return;
     setBusy(true);
     setError("");
@@ -253,14 +276,15 @@ export function CollectionEvidence({ id }: { id: string }) {
     setPreview(null);
     try {
       if (action === "plan") {
-        const plan = await api<Plan>(recoveryRequest(base, excludeArtist).path);
-        if (plan.round !== round) {
+        const response = await api<Plan>(recoveryRequest(base, artist).path);
+        const plan: Preview = { ...response, kind: "search" };
+        if (!currentPlan(report, plan)) {
           setReceipt("Список изменился. После обновления снова запросите план.");
           refresh((v) => v + 1);
           return;
         }
         if (plan.tracks && !plan.token) throw new Error("План поиска устарел. Обновите данные.");
-        setPreview({ ...plan, kind: "search" });
+        setPreview(plan);
         return;
       }
       if (action === "preview") {
@@ -270,9 +294,10 @@ export function CollectionEvidence({ id }: { id: string }) {
         return;
       }
       if (action === "recover") {
-        if (preview?.kind !== "search" || preview.round !== round || !preview.tracks) return;
-        const request = recoveryRequest(base, excludeArtist, preview);
+        if (preview?.kind !== "search" || !currentPlan(report, preview) || !preview.tracks) return;
+        const request = recoveryRequest(base, artist, preview);
         await api(request.path, request.options);
+        if (report.recovery) setGroup("timing");
       } else if (action === "apply" || action === "cover") {
         let tokens: Changes["tokens"];
         if (action === "cover") {
@@ -340,7 +365,7 @@ export function CollectionEvidence({ id }: { id: string }) {
               {new Date(report.retry_at * 1000).toLocaleTimeString("ru-RU")}.
             </p>
           )}
-          {settled(report) && preview?.kind !== "changes" && (
+          {settled(report) && !report.recovery && (
             <label>
               Исключить исполнителя
               <input
@@ -393,8 +418,8 @@ export function CollectionEvidence({ id }: { id: string }) {
           <p>Песня может попасть в несколько разделов. Общий счётчик учитывает её один раз.</p>
           {group === "timing" && (
             <p>
-              Таймкоды предлагаются для проверки. Сверка не записывает их в файлы, даже если совпали
-              все строки.
+              Варианты из неполной выдачи LRCLIB доступны только для сверки. Даже при совпадении
+              всех строк Фонотека не записывает таймкоды в файлы.
             </p>
           )}
           <p>

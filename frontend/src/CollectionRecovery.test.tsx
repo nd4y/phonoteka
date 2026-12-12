@@ -71,20 +71,54 @@ describe("catalogue recovery", () => {
 
   it("offers a preview, never direct application, after a completed recovery", () => {
     const { html, clicks, onAction } = controls();
+    expect(html).toContain("Показать план повторного поиска текстов");
+    expect(html).not.toContain("Найти пропущенные данные");
     expect(html).toContain("Проверить изменения альбомов и обложек");
     expect(html).not.toContain("Записать");
+    clicks[0]();
+    expect(onAction).toHaveBeenCalledWith("plan");
     clicks[1]();
     expect(onAction).toHaveBeenCalledWith("preview");
   });
 
+  it("previews only failed lyrics searches and keeps limited results in review", () => {
+    const preview = { ...search, albums: 0, timings: 4 };
+    const { html, clicks, onAction } = controls({ preview });
+    expect(html).toContain("Файлов для повторного поиска текстов - 4");
+    expect(html).toContain("Прежний фильтр исполнителя сохранится");
+    expect(html).toContain("Альбомы и обложки повторно не проверяются");
+    expect(html).toContain("неполной выдачи LRCLIB доступны только для сверки");
+    expect(html).toContain("Уточнить по каталогам (4)");
+    expect(html).not.toContain("Записать");
+    expect(onAction).not.toHaveBeenCalled();
+    expect(controls({ preview, busy: true }).clicks).toHaveLength(0);
+    clicks[0]();
+    expect(onAction).toHaveBeenCalledWith("recover");
+  });
+
   it("uses the unique track count, not the sum of overlapping search groups", () => {
-    const { html, clicks, onAction } = controls({ preview: search });
+    const { html, clicks, onAction } = controls({
+      report: { ...report, recovery: false },
+      preview: search,
+    });
     expect(html).toContain("Уточнить по каталогам (4)");
     expect(html).toContain("Поиск не меняет файлы");
     expect(html).not.toContain(search.token);
     expect(onAction).not.toHaveBeenCalled();
     clicks[0]();
     expect(onAction).toHaveBeenCalledWith("recover");
+  });
+
+  it("blocks a retry if the preview includes albums or omits tracks from the timing count", () => {
+    for (const preview of [
+      { ...search, timings: 4 },
+      { ...search, albums: 0 },
+    ]) {
+      const { html, clicks, onAction } = controls({ preview });
+      expect(html).not.toContain("Уточнить по каталогам");
+      clicks[0]();
+      expect(onAction).toHaveBeenCalledWith("plan");
+    }
   });
 
   it("requires explicit confirmation for the exact previewed fields", () => {
@@ -118,7 +152,7 @@ describe("catalogue recovery", () => {
       const { html } = controls({ report: { ...report, round: 3 }, preview });
       expect(html).not.toContain("Записать");
       expect(html).not.toContain("Уточнить по каталогам");
-      expect(html).toContain("Найти пропущенные данные");
+      expect(html).toContain("Показать план повторного поиска текстов");
     }
     expect(
       controls({ report: { ...report, recovery: false }, preview: changes }).html,
@@ -131,6 +165,9 @@ describe("catalogue recovery", () => {
       { ...search, tracks: 0, albums: 0, timings: 0 },
     ]) {
       const { html, clicks, onAction, onDismiss } = controls({ preview });
+      if (preview.kind === "search") {
+        expect(html).toContain("Файлов для повторного поиска текстов сейчас нет");
+      }
       expect(html).toContain("Закрыть");
       expect(clicks).toHaveLength(1);
       clicks[0]();

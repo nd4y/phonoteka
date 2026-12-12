@@ -2,6 +2,8 @@
 
 In the missing-data report, select “Найти пропущенные данные” to see which files qualify for a [catalog follow-up on albums, covers and lyric timing](docs/en/enrichment-gaps.md#catalog-follow-up). Searches and line comparisons against an existing transcript leave files unchanged. Review the results before starting a separate write of confirmed album names and covers.
 
+After the follow-up, “Показать план повторного поиска текстов” selects only unsuccessful lyric searches and keeps the original artist filter. Matches from a partial LRCLIB result page are available for comparison with the audio and stay out of automatic writes.
+
 The processing screen stops refreshing when there is no work to observe. The ASR queue wakes when a new job is committed. Music delivery wakes when a Ready publication or its rollback settles.
 
 In a completed folder report, the missing-data check compares lyric timing line by line, checks instrumental performances and finds front covers for the exact release.

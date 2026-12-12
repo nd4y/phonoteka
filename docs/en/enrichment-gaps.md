@@ -2,7 +2,7 @@
 
 ## Catalog follow-up
 
-In the automatic folder report, wait for “Проверка недостающих данных” to finish. Each report allows one catalog follow-up. Phonoteka reuses the file revisions that passed the original checks. It skips mixes, spoken recordings and files that have changed.
+In the automatic folder report, wait for “Проверка недостающих данных” to finish. Phonoteka reuses the file revisions that passed the original checks. It skips mixes, spoken recordings and files that have changed.
 
 1. Optionally enter one name in “Исключить исполнителя”. The filter checks both the track artist and the album artist. Select “Найти пропущенные данные”. The plan counts each file once overall, even when it appears in both the album and cover group and the lyric timing group. Preview the plan again if you change the filter.
 2. Select “Уточнить по каталогам (N)”. Phonoteka queries the available catalogs without resending audio or fingerprints. The search leaves files unchanged. If no files qualify, there is no start button.
@@ -15,6 +15,15 @@ Phonoteka checks the recording and its track position on official MusicBrainz re
 ### Timed lyrics
 
 Phonoteka queries LRCLIB again using the song metadata. “Найден текст для проверки по аудио” means that comparison still requires a suitable transcript for this file revision. Russian lyrics require GigaAM. If the transcript is available, expand the result to compare each line's reference time with its position in the audio. If the new comparison confirms fewer lines, the report preserves the previous result and explains why. Partial matches stay in review.
+
+### Retry unsuccessful lyric searches
+
+After the follow-up, select “Показать план повторного поиска текстов”. Each report allows one retry for lyric searches where Phonoteka did not receive a complete response. Phonoteka keeps the original artist exclusion and skips album and cover checks. Review the file count and select “Уточнить по каталогам (N)”. If no files qualify, close the plan.
+
+When LRCLIB returns a full page of results, other versions may exist beyond that page. Even an exact match on this page is available only for review. Look for these results under “Таймкоды”.
+
+- “В неполной выдаче найден текст для сверки”. Expand the track to see the line comparison if a suitable transcript is available. Even a match on every line does not authorize an automatic timestamp write.
+- “Среди показанных вариантов нет точного совпадения”. None of the displayed results matched. Other parts of the catalog may still contain a match.
 
 ## Retry by saved lyric ID
 
