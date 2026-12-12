@@ -13,7 +13,7 @@ from .providers import Providers, ProviderError, embedded_recording_id, lyric_ca
 KIND = 'collection_evidence'
 PROFILE = 'collection-evidence-v1'
 INSTRUMENTAL = 'c031ed4f-c9bb-4394-8cf5-e8ce4db512ae'
-EVIDENCE_VERSION = 3
+EVIDENCE_VERSION = 4
 # The first result keeps the original wire and storage format. A file contributes
 # once to job progress and once to each applicable field's report.
 FIELD_RESULTS = """WITH completed AS (
@@ -62,7 +62,45 @@ def expired_timing(analysis):
         and (c.get('match') or {}).get('state')=='matching_metadata')
 
 
-def retry_plan(conn, identity):
+def transcript_references(conn, row, analysis):
+    """Recover only the IDs of expired candidates for an independent transcript.
+
+    A subtitle search hit need not have had timed lyrics. The response still
+    has to pass the same metadata, duration, language and line checks.
+    """
+    asr = analysis.get('asr') or {}
+    if (analysis.get('alignment') or analysis.get('alignment_usage')
+            or not (asr.get('words') or any(s.get('words') for s in asr.get('segments') or []))
+            or asr.get('input_sha256') != row['sha256']):
+        return []
+    exact = [c for c in analysis.get('candidates', []) if c.get('provider') == 'lrclib'
+             and (c.get('match') or {}).get('state') == 'matching_metadata']
+    if any(c.get('instrumental_claim') is True for c in exact):
+        return []
+    eligible = []
+    for candidate in exact:
+        usage = candidate.get('usage') or {}
+        key = candidate.get('id')
+        if (candidate.get('kind') == 'lyrics' and candidate.get('transient_only') is True
+                and candidate.get('instrumental_claim') is False and usage.get('allow_fetch') is True
+                and isinstance(key, str) and key.startswith('lrclib:') and usage.get('candidate_id') == key
+                and usage.get('origin') == 'provider_acquired' and usage.get('data_type') == 'lyrics'):
+            eligible.append(candidate)
+    keys = renewable_ids(eligible)
+    if not keys or audio_check.candidates(conn, row, analysis, set()) != []:
+        return []
+    rights = provider_policy.rule(conn, 'lrclib', 'lyrics')
+    if (not all(rights.get('allow_' + op) for op in ('fetch', 'cache', 'derived_analysis'))
+            or rights.get('cache_ttl', 0) <= 0 or not automatic_quality.inference_bound(conn, row, asr)):
+        return []
+    return keys
+
+
+def transcript_key(analysis, ids):
+    return audio_check.digest([analysis['asr'], ids])
+
+
+def retry_plan(conn, identity, *, bindings=None):
     groups = {}
     def include(track_id, group):
         groups.setdefault(track_id,set()).add(group)
@@ -75,6 +113,16 @@ def retry_plan(conn, identity):
     version = conn.execute("SELECT json_extract(payload,'$.evidence_version') FROM jobs WHERE id=?",(identity,)).fetchone()
     if version and (version[0] or 0) >= EVIDENCE_VERSION:
         return groups, []
+    # v3 checked multiple fields but missed expired lyrics for transcriptions
+    # without any earlier alignment. Preserve every completed comparison.
+    transcript_only = bool(version and version[0] == 3)
+    run = preparation.load(conn)
+    job = conn.execute("SELECT payload,auth_epoch FROM jobs WHERE id=?",(identity,)).fetchone()
+    payload = json.loads(job['payload'])
+    current_scan = (run.get('scan_id') and run.get('id') == payload.get('run_id') and run.get('state') == 'review'
+                    and run.get('epoch') == job['auth_epoch'] and run.get('root') == payload['root'])
+    if transcript_only and not current_scan:
+        return {}, []
     # Before v3, cover short-circuited both lyric checks. Only revisit actual
     # candidate groups missing from a successful receipt for this same revision.
     for r in conn.execute("""SELECT i.item_key,i.result,t.id,t.status,t.sha256,t.metadata,a.payload
@@ -85,20 +133,27 @@ def retry_plan(conn, identity):
             AND EXISTS(SELECT 1 FROM json_each(a.payload,'$.candidates') c WHERE json_extract(c.value,'$.provider')='lrclib'
                 AND json_extract(c.value,'$.match.state')='matching_metadata')""",(identity,)):
         checked = {receipt['group'] for receipt in receipts(json.loads(r['result']))}
-        for group in scopes(r,json.loads(r['metadata']),json.loads(r['payload'])):
+        if transcript_only and checked & {'timing', 'instrumental'}:
+            continue
+        meta, analysis = json.loads(r['metadata']), json.loads(r['payload'])
+        if transcript_only:
+            if (not excluded(r, meta, analysis) and 'synced_lyrics' in enrichment_gaps.missing_fields(meta)
+                    and (ids := transcript_references(conn, r, analysis))):
+                include(r['item_key'], 'timing')
+                if bindings is not None:
+                    bindings[r['item_key']] = transcript_key(analysis, ids)
+            continue
+        for group in scopes(r, meta, analysis, conn=conn):
             if group not in checked:
                 include(r['item_key'],group)
     # v2 also omitted files with embedded art, missing lyrics and missing tags
     # from its payload entirely. Add only exact revisions in the original scan.
-    run = preparation.load(conn)
-    job = conn.execute("SELECT payload,auth_epoch FROM jobs WHERE id=?",(identity,)).fetchone()
-    payload = json.loads(job['payload'])
     added = []
-    if (run.get('scan_id') and run.get('id') == payload.get('run_id') and run.get('state') == 'review'
-            and run.get('epoch') == job['auth_epoch'] and run.get('root') == payload['root']):
+    if current_scan:
         frozen = {item['track_id'] for item in payload['items']}
-        added = list(manifest(conn, run['scan_id'], exclude=frozen, previously_omitted=True))
-    if version and version[0] == 2:
+        added = list(manifest(conn, run['scan_id'], exclude=frozen, previously_omitted=True,
+                              transcript_only=transcript_only))
+    if version and version[0] in (2, 3):
         return groups, added
     # A v1-only correction can also re-open a primary recording identity.
     for r in conn.execute("""SELECT i.item_key,json_extract(i.result,'$.group') AS g,t.metadata,a.payload FROM job_items i JOIN tracks t ON i.item_key=t.id
@@ -126,7 +181,7 @@ def excluded(row, meta, analysis):
             or any(analysis.get(k) for k in ('possible_mix', 'multiple_recordings', 'critical_conflicts', 'unresolved_conflicts')))
 
 
-def scopes(row, meta, analysis):
+def scopes(row, meta, analysis, *, conn=None):
     if excluded(row,meta,analysis):
         return []
     missing = enrichment_gaps.missing_fields(meta)
@@ -135,7 +190,8 @@ def scopes(row, meta, analysis):
         return groups
     options = [c for c in analysis.get('candidates', []) if c.get('provider') == 'lrclib']
     exact = [c for c in options if (c.get('match') or {}).get('state') == 'matching_metadata']
-    if any(c.get('lrc') for c in exact) or expired_timing(analysis):
+    if (any(c.get('lrc') for c in exact) or expired_timing(analysis)
+            or (conn is not None and transcript_references(conn, row, analysis))):
         groups.append('timing')
     elif (exact and all(c.get('instrumental_claim') is True for c in exact)
             and not any(c.get('lrc') or c.get('plain_lyrics') for c in options)):
@@ -218,12 +274,11 @@ def inspect_groups(settings, item, job_id):
         conn.execute('BEGIN')
         row, meta, analysis, saved = read_input(conn, item)
         skipped = [({'group':'skipped','outcome':'no_evidence'}, None, None)]
-        if excluded(row,meta,analysis) or ((meta.get('cue_export') or meta.get('audio_export'))
-                and row['id'] in catalog_sources.completed_sources(conn)):
+        blocked = excluded(row,meta,analysis) or ((meta.get('cue_export') or meta.get('audio_export'))
+                and row['id'] in catalog_sources.completed_sources(conn))
+        binding = item.get('timing_reference')
+        if blocked and not binding:
             return skipped
-        groups = scopes(row, meta, analysis)
-        if groups:
-            provider_policy.require_track(settings, row, 'derived_analysis', conn=conn)
         previous = conn.execute('SELECT result FROM job_items WHERE job_id=? AND item_key=?',
                                 (job_id,row['id'])).fetchone()
         retained = {}
@@ -234,6 +289,22 @@ def inspect_groups(settings, item, job_id):
                 continue
             part.pop('retry_at', None)
             retained[part['group']] = part
+        if binding:
+            # An omitted timing check must never turn into a new classification.
+            # Keep previous cover evidence even if the reference was revoked.
+            ids = [] if blocked else transcript_references(conn, row, analysis)
+            if (not ids or transcript_key(analysis, ids) != binding
+                    or 'synced_lyrics' not in enrichment_gaps.missing_fields(meta)):
+                reason = 'field_locked' if 'lrc' in field_policy.load(conn, row['id'])['locks'] else 'evidence_changed'
+                prior = [(v, None, None) for k, v in retained.items() if k not in ('skipped', 'timing')]
+                return [*prior, ({'group':'timing','outcome':reason}, None, None)]
+            groups = list(item['retry_fields'])
+            if 'cover' in retained and 'cover' not in groups:
+                groups.insert(0, 'cover')
+        else:
+            groups = scopes(row, meta, analysis, conn=conn)
+        if groups:
+            provider_policy.require_track(settings, row, 'derived_analysis', conn=conn)
         # A previously confirmed instrumental may be the reason lyrics are no
         # longer missing when a sibling field resumes after a provider pause.
         if enrichment_gaps.verified_instrumental(meta):
@@ -267,7 +338,7 @@ def inspect_group(conn, row, meta, analysis, saved, group):
         asr = analysis.get('asr') or {}
         if not texts:
             result['outcome'] = 'reference_unavailable'
-            ids = expired_timing(analysis)
+            ids = expired_timing(analysis) or transcript_references(conn, row, analysis)
             if (ids and texts is not None and automatic_quality.inference_bound(conn,row,asr)):
                 return result, ids, {'meta':meta}
         elif not automatic_quality.inference_bound(conn, row, asr) or (audio_check.language(texts) == 'ru' and
@@ -313,7 +384,12 @@ async def fresh_lyric(worker, key, meta, authorize):
 def compare_fresh(settings,item,texts):
     with db.connect(settings.db_path) as conn:
         row, meta, analysis, _ = read_input(conn,item)
-        if 'timing' not in scopes(row,meta,analysis) or audio_check.candidates(conn,row,analysis,set()) is None:
+        if item.get('timing_reference'):
+            ids = transcript_references(conn, row, analysis)
+            if not ids or transcript_key(analysis, ids) != item['timing_reference']:
+                return {'outcome':'evidence_changed'}
+            provider_policy.require_track(settings, row, 'derived_analysis', conn=conn)
+        if 'timing' not in scopes(row,meta,analysis,conn=conn) or audio_check.candidates(conn,row,analysis,set()) is None:
             return {'outcome':'evidence_changed'}
         asr = analysis.get('asr') or {}
         if (not automatic_quality.inference_bound(conn,row,asr) or
@@ -482,7 +558,7 @@ def save_cover(settings, item, identity, revision, cover, authorize, proof=None)
                          (db.encode(analysis), db.utcnow(), row['id'], row['sha256']))
         return 'front_found'
 
-def manifest(conn, scan, *, exclude=(), previously_omitted=False):
+def manifest(conn, scan, *, exclude=(), previously_omitted=False, transcript_only=False):
     retained = catalog_sources.completed_sources(conn)
     rows = conn.execute("""SELECT t.id,t.relative_path,t.sha256,t.metadata,t.status
         FROM settings p JOIN json_each(p.value) m JOIN tracks t ON t.id=json_extract(m.value,'$[0]')
@@ -495,17 +571,25 @@ def manifest(conn, scan, *, exclude=(), previously_omitted=False):
                 or not enrichment_gaps.individual_music(meta, row['sha256'])):
             continue
         need = enrichment_gaps.missing_fields(meta)
+        item = {'track_id': row['id'], 'relative_path': row['relative_path'], 'sha256': row['sha256']}
         if 'cover' in need or need == ['synced_lyrics']:
             if previously_omitted:
                 continue
         elif 'synced_lyrics' in need:
             saved = conn.execute('SELECT payload FROM analyses WHERE track_id=? AND input_sha256=?',
                                  (row['id'],row['sha256'])).fetchone()
-            if not saved or not scopes(row,meta,json.loads(saved['payload'])):
+            if not saved:
+                continue
+            analysis = json.loads(saved['payload'])
+            if transcript_only:
+                if excluded(row, meta, analysis) or not (ids := transcript_references(conn, row, analysis)):
+                    continue
+                item.update(timing_reference=transcript_key(analysis, ids), retry_fields=['timing'])
+            elif not scopes(row, meta, analysis, conn=conn):
                 continue
         else:
             continue
-        yield {'track_id': row['id'], 'relative_path': row['relative_path'], 'sha256': row['sha256']}
+        yield item
 
 
 def install(app, settings):
@@ -553,7 +637,8 @@ def install(app, settings):
                     or job['state'] not in ('succeeded','completed_with_errors') or not webhooks.can_accept(conn)):
                 raise security.error(409,'preparation_unavailable','Обновите состояние проверки.')
             # Keep the frozen inputs, previous result and every conclusive row.
-            groups, added = retry_plan(conn,identity)
+            bindings = {}
+            groups, added = retry_plan(conn, identity, bindings=bindings)
             count = len(groups) + len(added)
             if not count:
                 raise security.error(409,'no_candidates','Нет доступных повторных проверок.')
@@ -565,6 +650,10 @@ def install(app, settings):
                         part['recheck'] = True
                 conn.execute("UPDATE job_items SET state='deferred',result=? WHERE job_id=? AND item_key=?",
                              (db.encode(pack_receipts(parts)),identity,track_id))
+            for item in payload['items']:
+                key = item['track_id']
+                if key in bindings:
+                    item.update(timing_reference=bindings[key], retry_fields=sorted(groups[key]))
             payload['items'].extend(added)
             payload.update(review_round=current_round+1,evidence_version=EVIDENCE_VERSION,evidence_deadline=time.time()+3600)
             payload.pop('retry_at',None)

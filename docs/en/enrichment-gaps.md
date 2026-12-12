@@ -1,5 +1,9 @@
 # Why a field is missing
 
+If the lyrics expired before the first line comparison, open the missing-data section of the folder report and retry the skipped checks. Phonoteka requests the reference from LRCLIB by its saved ID and checks the audio revision, source permissions, title, artist, duration and language. Russian lyrics require a GigaAM transcript. This step reuses the existing transcript without uploading audio again.
+
+Completed cover checks and previous line comparisons are preserved. Partial matches stay in review. Evidence of multiple recordings blocks automatic preparation and field writes even if the general mix flag is absent.
+
 The folder wizard retries status updates after a temporary connection failure. When the server responds, the warning clears and the progress counters update.
 
 A new search preserves the lyric source and its original retention period. For older entries, Phonoteka recovers this information from the alignment job for the same file revision. If the source cannot be verified or its retention period has expired, checking timestamps requires a fresh reference. The independent transcript is retained.
