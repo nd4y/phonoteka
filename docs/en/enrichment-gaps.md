@@ -1,5 +1,23 @@
 # Why a field is missing
 
+## Catalog follow-up
+
+In the automatic folder report, wait for “Проверка недостающих данных” to finish. Each report allows one catalog follow-up. Phonoteka reuses the file revisions that passed the original checks. It skips mixes, spoken recordings and files that have changed.
+
+1. Optionally enter one name in “Исключить исполнителя”. The filter checks both the track artist and the album artist. Select “Найти пропущенные данные”. The plan counts each file once overall, even when it appears in both the album and cover group and the lyric timing group. Preview the plan again if you change the filter.
+2. Select “Уточнить по каталогам (N)”. Phonoteka queries the available catalogs without resending audio or fingerprints. The search leaves files unchanged. If no files qualify, there is no start button.
+3. When the search finishes, select “Проверить изменения альбомов и обложек”. Review the file and field counts. Select “Записать подтверждённые данные (N)” to write only the verified album names and covers in this selection. Versions that pass verification go to the Ready collection. Lyrics and timestamps stay unchanged.
+
+### Albums and covers
+
+Phonoteka checks the recording and its track position on official MusicBrainz releases. “Найдено издание для ручной проверки” means the link to the file still needs confirmation. An ISRC match alone cannot authorize a write. When the album name is confirmed but the eligible editions lack a common verified front cover in Cover Art Archive, only the album name may qualify for writing.
+
+### Timed lyrics
+
+Phonoteka queries LRCLIB again using the song metadata. “Найден текст для проверки по аудио” means that comparison still requires a suitable transcript for this file revision. Russian lyrics require GigaAM. If the transcript is available, expand the result to compare each line's reference time with its position in the audio. If the new comparison confirms fewer lines, the report preserves the previous result and explains why. Partial matches stay in review.
+
+## Retry by saved lyric ID
+
 If the lyrics expired before the first line comparison, open the missing-data section of the folder report and retry the skipped checks. Phonoteka requests the reference from LRCLIB by its saved ID and checks the audio revision, source permissions, title, artist, duration and language. Russian lyrics require a GigaAM transcript. This step reuses the existing transcript without uploading audio again.
 
 Completed cover checks and previous line comparisons are preserved. Partial matches stay in review. Evidence of multiple recordings blocks automatic preparation and field writes even if the general mix flag is absent.

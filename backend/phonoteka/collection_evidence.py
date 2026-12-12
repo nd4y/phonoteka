@@ -408,6 +408,9 @@ async def check_item(worker, job, item):
     from .worker import root_identity
     if await worker.io(root_identity, worker.settings.work_root) != json.loads(job['payload'])['root']:
         raise media.MediaError('conflict', 'Папка коллекции изменилась')
+    if item.get('recovery'):
+        from . import evidence_recovery
+        return await evidence_recovery.check(worker, job, item, authorize)
     checks = await worker.io(inspect_groups, worker.settings, item, job['id'])
     parts = []
     for result, identity, context in checks:
@@ -593,6 +596,9 @@ def manifest(conn, scan, *, exclude=(), previously_omitted=False, transcript_onl
 
 
 def install(app, settings):
+    from . import evidence_recovery
+    evidence_recovery.install(app, settings)
+
     @app.post('/api/preparation/{run_id}/evidence', status_code=202)
     def start(run_id: uuid.UUID, request: Request):
         from .worker import root_identity
@@ -670,6 +676,7 @@ def install(app, settings):
         with db.connect(settings.db_path) as conn:
             conn.execute('BEGIN')
             job = conn.execute("""SELECT state,stage,total,completed,failed,COALESCE(json_extract(payload,'$.review_round'),0) AS round,
+                                  json_type(payload,'$.recovery') AS recovery,
                                   json_extract(payload,'$.retry_at') AS retry_at FROM jobs WHERE id=? AND auth_epoch=? AND kind=?""",
                                (identity,active['auth_epoch'],KIND)).fetchone()
             if not job:
@@ -689,7 +696,7 @@ def install(app, settings):
             if job['state'] in ('succeeded','completed_with_errors'):
                 groups, added = retry_plan(conn,identity)
                 retryable = len(groups) + len(added)
-            return {**dict(job),'job_id':identity,'counts':counts,'items':items,'retryable':retryable}
+            return {**dict(job),'recovery':bool(job['recovery']),'job_id':identity,'counts':counts,'items':items,'retryable':retryable}
 
     @app.get('/api/preparation/{run_id}/evidence/covers')
     def applicable(run_id: uuid.UUID, request: Request):

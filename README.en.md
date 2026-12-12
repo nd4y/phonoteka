@@ -1,6 +1,6 @@
 # phonoteka
 
-In the missing-data report, retry a skipped timing check using an existing audio transcript. The check leaves the audio files unchanged.
+In the missing-data report, select “Найти пропущенные данные” to see which files qualify for a [catalog follow-up on albums, covers and lyric timing](docs/en/enrichment-gaps.md#catalog-follow-up). Searches and line comparisons against an existing transcript leave files unchanged. Review the results before starting a separate write of confirmed album names and covers.
 
 The processing screen stops refreshing when there is no work to observe. The ASR queue wakes when a new job is committed. Music delivery wakes when a Ready publication or its rollback settles.
 

@@ -203,6 +203,20 @@ def matching_timed_lyrics(candidate):
 
 
 
+def _recovery_row(row, expected_id):
+    # Distinguish a negative instrumental claim from a missing flag. A mismatched
+    # response cannot stand in for an expired exact reference.
+    return (isinstance(row, dict) and type(row.get('id')) is int and 0 < row['id'] < 10**12
+            and (expected_id is None or row['id'] == expected_id)
+            and type(row.get('instrumental')) is bool
+            and all(isinstance(row.get(k), str) and 0 < len(row[k].strip()) <= 512
+                    for k in ('trackName', 'artistName'))
+            and all(row.get(k) is None or isinstance(row[k], str)
+                    for k in ('albumName', 'syncedLyrics', 'plainLyrics'))
+            and (row.get('duration') is None or type(row['duration']) in (int, float)
+                 and 0 <= row['duration'] <= 86400))
+
+
 def musicbrainz_candidate(row, query, duration, restrict_album):
     identity = row['id']
     artist = ''.join(x.get('name', x.get('artist', {}).get('name', '')) + x.get('joinphrase', '')
@@ -469,7 +483,9 @@ class Providers:
                 return None
         return identity
 
-    async def lyrics(self, query, duration, *, expanded_only=False):
+    async def lyrics(self, query, duration, *, expanded_only=False, recovery_ids=None):
+        if recovery_ids is not None and expanded_only:
+            raise ValueError('Recovery requires the complete lyrics search')
         base = 'https://lrclib.net/api/'
         named = {'track_name': query['title'], 'artist_name': query['artist']}
         attempts = []
@@ -484,6 +500,12 @@ class Providers:
                 attempts.append(('search', {'q': phrase}))
             if credit:
                 attempts.append(('search', {'track_name': credit[0], 'artist_name': credit[1]}))
+        if recovery_ids is not None:
+            if query.get('album'):
+                # Album search can find variants whose duration was rounded
+                # differently. Always rank against the original duration.
+                attempts.append(('search', {**named, 'album_name': query['album']}))
+            return await self._recover_lyrics(query, duration, base, attempts, recovery_ids)
         candidates = {}
         for endpoint, params in attempts:
             try:
@@ -504,6 +526,57 @@ class Providers:
         return sorted(candidates.values(), key=lambda value: (
             not matching_timed_lyrics(value), len(value['match']['reasons']), not bool(value['lrc']),
             value['match']['duration_delta'] or 0))[:8]
+
+    async def _recover_lyrics(self, query, duration, base, attempts, ids):
+        """Collect bounded variants for review without the normal first-hit shortcut."""
+        if (not isinstance(ids, (list, tuple)) or len(ids) > 32
+                or any(type(key) is not int or not 0 < key < 10**12 for key in ids)):
+            raise ProviderError('invalid_reference', 'lrclib', 'Неверный список идентификаторов текста')
+        requests = [('get/' + str(key), None, key) for key in sorted(set(ids))]
+        requests.extend((endpoint, params, None) for endpoint, params in attempts)
+        candidates = {}
+        incomplete = None
+        for endpoint, params, expected in requests:
+            try:
+                response = await self.get('lrclib', base + endpoint, params)
+            except ProviderError as exc:
+                if not candidates or exc.code in {'rate_limited', 'provider_cooldown', 'provider_policy_denied'}:
+                    raise
+                incomplete = exc.code
+                break
+            if response is None:  # A 404 is a completed lookup with no result.
+                continue
+            if endpoint == 'search':
+                if not isinstance(response, list):
+                    incomplete = 'invalid_response'
+                    continue
+                rows = response[:20]
+                if len(response) >= 20:
+                    # A full page may conceal another edition or vocal version.
+                    incomplete = 'search_truncated'
+            else:
+                rows = [response]
+            for row in rows:
+                if not _recovery_row(row, expected):
+                    incomplete = 'invalid_response'
+                    continue
+                # Search variants are retrieval hints, never matching criteria.
+                candidate = lyric_candidate(row, query, duration)
+                key = candidate['id']
+                if key in candidates and candidates[key] != candidate:
+                    incomplete = 'reference_changed'
+                elif key not in candidates and len(candidates) >= 32:
+                    incomplete = 'search_truncated'
+                else:
+                    candidates[key] = candidate
+        if incomplete:
+            if not candidates:
+                raise ProviderError(incomplete, 'lrclib', 'Источник вернул неполные данные для сверки')
+            for candidate in candidates.values():
+                candidate['search_incomplete'] = incomplete
+        return sorted(candidates.values(), key=lambda value: (
+            not matching_timed_lyrics(value), len(value['match']['reasons']),
+            not bool(value['lrc']), value['match']['duration_delta'] or 0, value['id']))
 
     async def cover(self, release_id):
         if not re.fullmatch('[0-9a-fA-F-]{36}',release_id): raise ProviderError('invalid_release','coverartarchive','Неверный идентификатор релиза')

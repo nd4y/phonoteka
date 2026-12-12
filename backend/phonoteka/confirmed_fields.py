@@ -243,14 +243,23 @@ def evaluate(settings, conn, row, active, *, busy=None, retired=None):
     album, cover = album_and_cover(conn, metadata, candidates, matches) if matches else (None, None)
     tags = metadata.get('tags', {})
     art_references = []
-    if (not blocked and not matches and identity_error == 'recording_unconfirmed' and not metadata.get('has_art')
+    verified_album = False
+    if not blocked and identity_error in (None, 'recording_unconfirmed') and analysis.get('catalog_recovery'):
+        from . import evidence_recovery
+        proof = evidence_recovery.verified(conn, row, metadata, analysis)
+        if proof:
+            recording_ref, album, images = proof
+            verified_album = True
+            art_references = [recording_ref]
+            cover = images[0] if images else None
+    if (not verified_album and not blocked and not matches and identity_error == 'recording_unconfirmed' and not metadata.get('has_art')
             and all(not isinstance(tags.get(k), list) or len(tags[k]) == 1 for k in
                     ('musicbrainz_albumid', 'album', 'artist', 'title'))
             and UUID.fullmatch(scalar(tags, 'musicbrainz_albumid')) and scalar(tags, 'album').strip()):
         art_references = tagged_artwork_recordings(conn, metadata, analysis)
         _, cover = album_and_cover(conn, metadata, candidates, art_references)
     reviewed_cover = False
-    if (not blocked and not cover and identity_error in (None, 'recording_unconfirmed') and not metadata.get('has_art')
+    if (not verified_album and not blocked and not cover and identity_error in (None, 'recording_unconfirmed') and not metadata.get('has_art')
             and any(c.get('provider') == 'coverartarchive' and c.get('cover') for c in candidates)):
         from .edition_artwork import edition_id
         edition = edition_id(conn, row, metadata, analysis)
@@ -274,6 +283,8 @@ def evaluate(settings, conn, row, active, *, busy=None, retired=None):
         if present: continue
         c = chosen[field]
         reason = blocked[0] if blocked else identity_error
+        if field == 'album' and verified_album:
+            reason = None
         if field == 'cover' and (art_references or reviewed_cover) and cover:
             reason = None
         if not reason and field in policy['locks']: reason = 'field_locked'
